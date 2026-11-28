@@ -135,3 +135,58 @@ test("pre-initialize probes are answered without ending the session", async (t) 
   assert.deepEqual(outcome.responses[3], { jsonrpc: "2.0", id: 3, result: tools });
   assert.deepEqual(fixture.requests.map((request) => request.method), ["initialize", "notifications/initialized", "tools/list"]);
 });
+
+test("empty PROOFLINE_BASE_URL counts as unset, localhost loopback and blank lines work, and --check reports safe config status", async (t) => {
+  const { configuration } = await import("../src/bridge.js");
+  assert.equal(configuration({ PROOFLINE_TOKEN: token, PROOFLINE_BASE_URL: "" }).origin, "https://proofline.sh");
+  assert.equal(configuration({ PROOFLINE_TOKEN: token, PROOFLINE_BASE_URL: "http://localhost:8080" }).origin, "http://localhost:8080");
+  assert.equal(configuration({ PROOFLINE_TOKEN: token, PROOFLINE_BASE_URL: "http://127.0.0.2:9000" }).origin, "http://127.0.0.2:9000");
+
+  const tools = { tools: [] };
+  const headers = [];
+  const srv = createServer(async (request, response) => {
+    headers.push(request.headers["user-agent"]);
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    const body = JSON.parse(raw);
+    if (body.method === "initialize") return json(response, { jsonrpc: "2.0", id: body.id, result: { protocolVersion: protocol, capabilities: { tools: {} } } });
+    if (body.method === "notifications/initialized") { response.writeHead(202); return response.end(); }
+    json(response, { jsonrpc: "2.0", id: body.id, result: tools });
+  });
+  srv.listen(0, "127.0.0.1");
+  await once(srv, "listening");
+  t.after(() => { srv.closeAllConnections(); srv.close(); });
+  const localOrigin = `http://localhost:${srv.address().port}`;
+
+  const rawInput = `${JSON.stringify(initialize)}\n\r\n${JSON.stringify(notification)}\n\n${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" })}\r\n`;
+  const outcome = await run(localOrigin, rawInput);
+  assert.equal(outcome.code, 0);
+  assert.equal(outcome.stderr, "");
+  assert.deepEqual(outcome.responses.map((r) => r.id), ["init", 3]);
+  assert.ok(headers.every((ua) => typeof ua === "string" && ua.startsWith("proofline-mcp/")));
+
+  for (const args of [["--check"]]) {
+    const okChild = spawn(process.execPath, [binary, ...args], {
+      env: { ...process.env, PROOFLINE_TOKEN: token, PROOFLINE_BASE_URL: "" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "", err = "";
+    okChild.stdout.on("data", (c) => { out += c; });
+    okChild.stderr.on("data", (c) => { err += c; });
+    const [code] = await once(okChild, "close");
+    assert.equal(code, 0);
+    assert.match(out, /https:\/\/proofline\.sh/);
+    assert.equal(err, "");
+    assert.ok(!out.includes(token));
+
+    const badChild = spawn(process.execPath, [binary, ...args], {
+      env: { ...process.env, PROOFLINE_TOKEN: "", PROOFLINE_BASE_URL: "http://example.com" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let badErr = "";
+    badChild.stderr.on("data", (c) => { badErr += c; });
+    const [badCode] = await once(badChild, "close");
+    assert.equal(badCode, 1);
+    assert.match(badErr, /PROOFLINE_TOKEN/);
+  }
+});

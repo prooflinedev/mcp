@@ -38,7 +38,7 @@ env_vars = ["PROOFLINE_TOKEN"]
 
 Create a personal token in the Proofline console for the organization you want to use. The token selects the organization, so no organization ID is needed. Start with `reviews:read` and add scopes for the tools you need: `guidance:read`, `knowledge:read`, `reviews:request`, `reviews:rerun`, or `plans:implement`. The server enforces each tool's scopes and repository access.
 
-The default server URL is `https://proofline.sh`. For a dedicated Proofline deployment, set `PROOFLINE_BASE_URL` to its HTTPS origin. The package never opens a browser or stores credentials.
+The default server URL is `https://proofline.sh`. An empty `PROOFLINE_BASE_URL` counts as unset. For a dedicated Proofline deployment, set `PROOFLINE_BASE_URL` to its HTTPS origin. Run `npx -y @proofline/mcp --check` to verify configuration without starting the stdio loop. The package never opens a browser or stores credentials.
 
 ## Tools and results
 

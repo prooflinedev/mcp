@@ -1,5 +1,9 @@
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 
+export const VERSION = JSON.parse(
+  readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+).version;
 export const PROTOCOL = "2025-11-25";
 const REQUEST_LIMIT = 8192;
 const RESPONSE_LIMIT = 8 * 1024 * 1024;
@@ -20,14 +24,17 @@ export function configuration(env) {
   if (!token || /[\s\x00-\x1f\x7f]/u.test(token)) {
     throw new BridgeError("configuration: set PROOFLINE_TOKEN");
   }
-  const raw = env.PROOFLINE_BASE_URL ?? "https://proofline.sh";
+  const raw = env.PROOFLINE_BASE_URL || "https://proofline.sh";
   let origin;
   try { origin = new URL(raw); } catch { throw new BridgeError("configuration: invalid origin"); }
+  const loopback =
+    origin.hostname === "localhost" ||
+    origin.hostname === "[::1]" ||
+    /^127\.\d+\.\d+\.\d+$/.test(origin.hostname);
   if (raw !== raw.trim() || origin.username || origin.password || origin.search || origin.hash ||
       origin.pathname !== "/" ||
-      !(origin.protocol === "https:" || (origin.protocol === "http:" &&
-        ["127.0.0.1", "[::1]"].includes(origin.hostname)))) {
-    throw new BridgeError("configuration: require an HTTPS origin or loopback IP");
+      !(origin.protocol === "https:" || (origin.protocol === "http:" && loopback))) {
+    throw new BridgeError("configuration: require an HTTPS origin or loopback HTTP origin");
   }
   return { token, origin: origin.origin };
 }
@@ -42,7 +49,9 @@ async function* frames(input) {
       if (pending.length + end > REQUEST_LIMIT) throw new BridgeError("input", -32600);
       pending = Buffer.concat([pending, bytes.subarray(0, end)]);
       if (newline === -1) break;
-      yield pending;
+      const isBlank =
+        pending.length === 0 || (pending.length === 1 && pending[0] === 13);
+      if (!isBlank) yield pending;
       pending = Buffer.alloc(0);
       bytes = bytes.subarray(newline + 1);
     }
@@ -66,6 +75,7 @@ async function post(frame, config, protocol, notification) {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
         Origin: config.origin,
+        "User-Agent": `proofline-mcp/${VERSION}`,
         ...(protocol ? { "MCP-Protocol-Version": protocol } : {}),
       },
       body: frame,
