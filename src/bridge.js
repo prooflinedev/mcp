@@ -3,6 +3,8 @@ import { once } from "node:events";
 export const PROTOCOL = "2025-11-25";
 const REQUEST_LIMIT = 8192;
 const RESPONSE_LIMIT = 8 * 1024 * 1024;
+const REQUEST_TIMEOUT = 35_000;
+const TRANSPORT_TIMEOUTS = new Set(["UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "ETIMEDOUT"]);
 const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const identity = (value) => typeof value === "string" || Number.isSafeInteger(value);
 
@@ -56,11 +58,12 @@ async function send(output, message) {
 
 async function post(frame, config, protocol, notification) {
   let response;
+  const signal = AbortSignal.timeout(REQUEST_TIMEOUT);
   try {
     response = await fetch(`${config.origin}/mcp`, {
       method: "POST",
       redirect: "manual",
-      signal: AbortSignal.timeout(30_000),
+      signal,
       headers: {
         Authorization: `Bearer ${config.token}`,
         "Content-Type": "application/json",
@@ -94,6 +97,9 @@ async function post(frame, config, protocol, notification) {
     } catch { throw new BridgeError("response"); }
   } catch (error) {
     if (error instanceof BridgeError) throw error;
+    if (signal.aborted || TRANSPORT_TIMEOUTS.has(error.cause?.code ?? error.code)) {
+      throw new BridgeError("timeout");
+    }
     throw new BridgeError("transport");
   }
 }
@@ -142,7 +148,15 @@ export async function bridge(input, output, diagnostic, config) {
         notification = false;
         continue;
       }
-      const response = await post(frame, config, protocol, notification);
+      let response;
+      try {
+        response = await post(frame, config, protocol, notification);
+      } catch (error) {
+        if (notification || !(error instanceof BridgeError) || error.category !== "timeout") throw error;
+        await send(output, failure(error, id));
+        id = null;
+        continue;
+      }
       if (!notification) {
         if (!object(response) || response.jsonrpc !== "2.0" || response.id !== id ||
             ("result" in response) === ("error" in response) ||

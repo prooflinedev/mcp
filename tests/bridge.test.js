@@ -135,3 +135,37 @@ test("pre-initialize probes are answered without ending the session", async (t) 
   assert.deepEqual(outcome.responses[3], { jsonrpc: "2.0", id: 3, result: tools });
   assert.deepEqual(fixture.requests.map((request) => request.method), ["initialize", "notifications/initialized", "tools/list"]);
 });
+
+test("a timed-out response produces a correlated error and leaves stdio open", { timeout: 10_000 }, async (t) => {
+  const slow = { ...call, id: "timed-out" };
+  const next = { jsonrpc: "2.0", id: 8, method: "tools/list" };
+  const tools = { tools: [] };
+  const fixture = await server(t, (body, response) => {
+    if (body.id === slow.id) {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.write("{");
+      return;
+    }
+    json(response, { jsonrpc: "2.0", id: body.id, result: tools });
+  });
+  // Use the real fetch deadline and body cancellation without a 35-second test.
+  const preload = `
+    const timeout = AbortSignal.timeout;
+    AbortSignal.timeout = (milliseconds) => {
+      if (milliseconds < 35_000) throw new RangeError("MCP's transport deadline must be at least 35 seconds");
+      return timeout.call(AbortSignal, 1_000);
+    };
+  `;
+  const outcome = await run(fixture.origin, [initialize, notification, slow, next], {
+    NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(preload)}`,
+  });
+  assert.equal(outcome.code, 0);
+  assert.equal(outcome.responses[1].jsonrpc, "2.0");
+  assert.equal(outcome.responses[1].id, slow.id);
+  assert.equal(outcome.responses[1].error.code, -32000);
+  assert.equal(outcome.responses[1].error.data.category, "timeout");
+  assert.deepEqual(outcome.responses[2], { jsonrpc: "2.0", id: next.id, result: tools });
+  assert.deepEqual(fixture.requests.map((request) => request.method), [
+    "initialize", "notifications/initialized", "tools/call", "tools/list",
+  ]);
+});
