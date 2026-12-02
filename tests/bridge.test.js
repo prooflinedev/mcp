@@ -169,3 +169,47 @@ test("a timed-out response produces a correlated error and leaves stdio open", {
     "initialize", "notifications/initialized", "tools/call", "tools/list",
   ]);
 });
+
+test("PROOFLINE_REQUEST_TIMEOUT_MS sets the request deadline and keeps the correlated timeout", { timeout: 10_000 }, async (t) => {
+  const slow = { ...call, id: "slow-plan" };
+  const next = { jsonrpc: "2.0", id: 9, method: "tools/list" };
+  const tools = { tools: [] };
+  const fixture = await server(t, (body, response) => {
+    if (body.id === slow.id) {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.write("{");
+      return;
+    }
+    json(response, { jsonrpc: "2.0", id: body.id, result: tools });
+  });
+  // Every request must use the configured deadline; it is shortened only so the test stays fast.
+  const preload = `
+    const timeout = AbortSignal.timeout;
+    AbortSignal.timeout = (milliseconds) => {
+      if (milliseconds !== 120_000) throw new RangeError("expected the configured 120000 ms deadline");
+      return timeout.call(AbortSignal, 1_000);
+    };
+  `;
+  const outcome = await run(fixture.origin, [initialize, notification, slow, next], {
+    PROOFLINE_REQUEST_TIMEOUT_MS: "120000",
+    NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(preload)}`,
+  });
+  assert.equal(outcome.code, 0);
+  assert.equal(outcome.stderr, "");
+  assert.equal(outcome.responses[1].id, slow.id);
+  assert.equal(outcome.responses[1].error.code, -32000);
+  assert.equal(outcome.responses[1].error.data.category, "timeout");
+  assert.deepEqual(outcome.responses[2], { jsonrpc: "2.0", id: next.id, result: tools });
+});
+
+test("an invalid PROOFLINE_REQUEST_TIMEOUT_MS is refused before any request and named in the error", async (t) => {
+  const fixture = await server(t, () => assert.fail("unexpected request"));
+  for (const value of ["", "abc", "0", "34999", "600001", "60e3", "60000.5", " 60000", "-60000", "0x9c40"]) {
+    const outcome = await run(fixture.origin, [initialize], { PROOFLINE_REQUEST_TIMEOUT_MS: value });
+    assert.equal(outcome.code, 1, JSON.stringify(value));
+    assert.equal(outcome.responses.length, 0);
+    assert.match(outcome.stderr, /PROOFLINE_REQUEST_TIMEOUT_MS/u);
+    assert.match(outcome.stderr, /35000 to 600000/u);
+  }
+  assert.equal(fixture.requests.length, 0);
+});

@@ -4,6 +4,9 @@ export const PROTOCOL = "2025-11-25";
 const REQUEST_LIMIT = 8192;
 const RESPONSE_LIMIT = 8 * 1024 * 1024;
 const REQUEST_TIMEOUT = 35_000;
+// The server may legitimately take up to the default to answer, and a write
+// can still commit after the bridge gives up, so the deadline can only grow.
+export const REQUEST_TIMEOUT_RANGE = Object.freeze({ min: REQUEST_TIMEOUT, max: 600_000 });
 const TRANSPORT_TIMEOUTS = new Set(["UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "ETIMEDOUT"]);
 const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const identity = (value) => typeof value === "string" || Number.isSafeInteger(value);
@@ -31,7 +34,16 @@ export function configuration(env) {
         ["127.0.0.1", "[::1]"].includes(origin.hostname)))) {
     throw new BridgeError("configuration: require an HTTPS origin or loopback IP");
   }
-  return { token, origin: origin.origin };
+  return { token, origin: origin.origin, timeout: requestTimeout(env.PROOFLINE_REQUEST_TIMEOUT_MS) };
+}
+
+function requestTimeout(raw) {
+  if (raw === undefined) return REQUEST_TIMEOUT;
+  const milliseconds = /^[0-9]+$/u.test(raw) ? Number(raw) : NaN;
+  if (!(milliseconds >= REQUEST_TIMEOUT_RANGE.min && milliseconds <= REQUEST_TIMEOUT_RANGE.max)) {
+    throw new BridgeError("configuration: invalid PROOFLINE_REQUEST_TIMEOUT_MS");
+  }
+  return milliseconds;
 }
 
 async function* frames(input) {
@@ -58,7 +70,7 @@ async function send(output, message) {
 
 async function post(frame, config, protocol, notification) {
   let response;
-  const signal = AbortSignal.timeout(REQUEST_TIMEOUT);
+  const signal = AbortSignal.timeout(config.timeout ?? REQUEST_TIMEOUT);
   try {
     response = await fetch(`${config.origin}/mcp`, {
       method: "POST",

@@ -40,6 +40,8 @@ Create a personal token in the Proofline console for the organization you want t
 
 The default server URL is `https://proofline.sh`. For a dedicated Proofline deployment, set `PROOFLINE_BASE_URL` to its HTTPS origin. The package never opens a browser or stores credentials.
 
+Each request has a 35 second deadline by default. If your agent regularly calls slower tools, such as codebase questions or plans on a large repository, or works over a slow link, set `PROOFLINE_REQUEST_TIMEOUT_MS` to a longer deadline in milliseconds, for example `"PROOFLINE_REQUEST_TIMEOUT_MS": "120000"` in the `env` block above. The value must be a whole number from 35000 to 600000; anything else stops the bridge at startup with an error that names the variable. The deadline cannot go below the default because the server can take that long to answer, and a request the bridge abandons may still complete. Agents also apply their own tool call limits, so raise those too if they are shorter.
+
 ## Tools and results
 
 The package forwards the server's tool catalog and results unchanged. Tools cover review status and findings, review requests and reruns, captured fix context, and re-verification of pushed fixes. They also cover repository guidance, wiki pages, codebase questions, architecture documents, and plans. Available operations remain subject to token scopes, current repository authority, and organization policy.
@@ -50,7 +52,7 @@ The server keeps model and repository text wrapped as `untrusted_text`. Treat it
 
 The bridge accepts newline-delimited JSON-RPC on stdin and writes only protocol responses to stdout. Diagnostics go to stderr. The bridge forwards one request at a time and never retries. A failed mutation may have committed; inspect its state before making another request.
 
-The bridge supports Proofline's stateless JSON transport with protocol `2025-11-25`. Initialize, then send `notifications/initialized` before calling tools. The bridge limits input frames to 8 KiB, responses to 8 MiB, and requests to 35 seconds. A timed-out request returns a correlated JSON-RPC `-32000` error (`data.category: "timeout"`) without ending the bridge, so no restart is needed; because the call may still have run on the server, read state before repeating a write. It refuses redirects, SSE, and `MCP-Session-Id`. HTTP failures produce a correlated, sanitized JSON-RPC error; the bridge does not print upstream error bodies or credentials. HTTP refusals, timed-out notifications, and other transport failures exit 1. Clean input EOF exits 0.
+The bridge supports Proofline's stateless JSON transport with protocol `2025-11-25`. Initialize, then send `notifications/initialized` before calling tools. The bridge limits input frames to 8 KiB, responses to 8 MiB, and requests to 35 seconds unless `PROOFLINE_REQUEST_TIMEOUT_MS` sets a longer deadline. A timed-out request returns a correlated JSON-RPC `-32000` error (`data.category: "timeout"`) without ending the bridge, so no restart is needed; because the call may still have run on the server, read state before repeating a write. It refuses redirects, SSE, and `MCP-Session-Id`. HTTP failures produce a correlated, sanitized JSON-RPC error; the bridge does not print upstream error bodies or credentials. HTTP refusals, timed-out notifications, and other transport failures exit 1. Clean input EOF exits 0.
 
 ## Development and releases
 
