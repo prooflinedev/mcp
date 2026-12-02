@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { realpathSync } from "node:fs";
 import { createServer } from "node:http";
 import { Readable, Writable } from "node:stream";
 import test from "node:test";
@@ -8,7 +9,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const binary = process.env.PROOFLINE_MCP_TEST_BIN ?? fileURLToPath(new URL("../src/cli.js", import.meta.url));
 // The bridge module next to the binary under test, so packed runs test the packed copy.
-const { bridge } = await import(new URL("bridge.js", pathToFileURL(binary)).href);
+// Resolve a symlinked binary (such as node_modules/.bin/proofline-mcp) to its target first.
+const { bridge } = await import(new URL("bridge.js", pathToFileURL(realpathSync(binary))).href);
 const token = "test-token-never-print";
 const protocol = "2025-11-25";
 const initialize = { jsonrpc: "2.0", id: "init", method: "initialize", params: {
