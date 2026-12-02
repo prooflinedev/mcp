@@ -1,7 +1,10 @@
 import { once } from "node:events";
 
 export const PROTOCOL = "2025-11-25";
-const REQUEST_LIMIT = 8192;
+// Same limit as the CLI's bridge (prooflinedev/cli#144). The longest bounded
+// string in the server's tool schemas is 65,536 characters; escaped as surrogate
+// pairs that is at most 768 KiB, so 1 MiB leaves room for the envelope.
+const REQUEST_LIMIT = 1024 * 1024;
 const RESPONSE_LIMIT = 8 * 1024 * 1024;
 const REQUEST_TIMEOUT = 35_000;
 const TRANSPORT_TIMEOUTS = new Set(["UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "ETIMEDOUT"]);
@@ -35,21 +38,26 @@ export function configuration(env) {
 }
 
 async function* frames(input) {
-  let pending = Buffer.alloc(0);
+  // Collect a line's pieces and join them once at its newline, so a line that
+  // arrives in many small chunks is copied once rather than once per chunk.
+  let parts = [];
+  let size = 0;
   for await (const chunk of input) {
     let bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     while (bytes.length) {
       const newline = bytes.indexOf(10);
       const end = newline === -1 ? bytes.length : newline;
-      if (pending.length + end > REQUEST_LIMIT) throw new BridgeError("input", -32600);
-      pending = Buffer.concat([pending, bytes.subarray(0, end)]);
+      if (size + end > REQUEST_LIMIT) throw new BridgeError("input", -32600);
+      parts.push(bytes.subarray(0, end));
+      size += end;
       if (newline === -1) break;
-      yield pending;
-      pending = Buffer.alloc(0);
+      yield Buffer.concat(parts, size);
+      parts = [];
+      size = 0;
       bytes = bytes.subarray(newline + 1);
     }
   }
-  if (pending.length) throw new BridgeError("input", -32600);
+  if (size) throw new BridgeError("input", -32600);
 }
 
 async function send(output, message) {
