@@ -1,9 +1,11 @@
 import { once } from "node:events";
 
 export const PROTOCOL = "2025-11-25";
-// Same limit as the CLI's bridge (prooflinedev/cli#144). The longest bounded
-// string in the server's tool schemas is 65,536 characters; escaped as surrogate
-// pairs that is at most 768 KiB, so 1 MiB leaves room for the envelope.
+// 1 MiB of raw bytes per input line, the limit proposed for the CLI's bridge
+// (prooflinedev/cli#144). It fits the longest bounded string in the server's
+// tool schemas (65,536 characters, at most 768 KiB escaped) with room for the
+// envelope. A call with several large fields, or an unbounded one, can still
+// exceed it.
 const REQUEST_LIMIT = 1024 * 1024;
 const RESPONSE_LIMIT = 8 * 1024 * 1024;
 const REQUEST_TIMEOUT = 35_000;
@@ -38,9 +40,11 @@ export function configuration(env) {
 }
 
 async function* frames(input) {
-  // Collect a line's pieces and join them once at its newline, so a line that
-  // arrives in many small chunks is copied once rather than once per chunk.
-  let parts = [];
+  // Copy each piece into a buffer the bridge owns, so no view of an input chunk
+  // is kept however finely a line is split. Doubling the buffer keeps the total
+  // copying linear. The line is detached before it is yielded, so nothing else
+  // stays alive while its request is in flight.
+  let line = Buffer.alloc(0);
   let size = 0;
   for await (const chunk of input) {
     let bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -48,12 +52,18 @@ async function* frames(input) {
       const newline = bytes.indexOf(10);
       const end = newline === -1 ? bytes.length : newline;
       if (size + end > REQUEST_LIMIT) throw new BridgeError("input", -32600);
-      parts.push(bytes.subarray(0, end));
+      if (size + end > line.length) {
+        const grown = Buffer.allocUnsafe(Math.min(REQUEST_LIMIT, Math.max(size + end, line.length * 2)));
+        line.copy(grown, 0, 0, size);
+        line = grown;
+      }
+      bytes.copy(line, size, 0, end);
       size += end;
       if (newline === -1) break;
-      yield Buffer.concat(parts, size);
-      parts = [];
+      const frame = Buffer.from(line.subarray(0, size));
+      line = Buffer.alloc(0);
       size = 0;
+      yield frame;
       bytes = bytes.subarray(newline + 1);
     }
   }

@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
+import { Readable, Writable } from "node:stream";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const binary = process.env.PROOFLINE_MCP_TEST_BIN ?? fileURLToPath(new URL("../src/cli.js", import.meta.url));
+// The bridge module next to the binary under test, so packed runs test the packed copy.
+const { bridge } = await import(new URL("bridge.js", pathToFileURL(binary)).href);
 const token = "test-token-never-print";
 const protocol = "2025-11-25";
 const initialize = { jsonrpc: "2.0", id: "init", method: "initialize", params: {
@@ -151,6 +154,39 @@ test("an input line is bounded at 1 MiB", async (t) => {
   assert.equal(refused.responses[1].error.data.category, "input");
   assert.deepEqual(fixture.requests.slice(sent).map((request) => request.method),
     ["initialize", "notifications/initialized"], "the oversized call never reaches the server");
+});
+
+// Runs the bridge in-process on input delivered in pieces of exactly `size` bytes,
+// so the test, not the operating system's pipe, decides where lines are split.
+async function relayInPieces(origin, input, size) {
+  const bytes = Buffer.from(input);
+  const pieces = [];
+  for (let offset = 0; offset < bytes.length; offset += size) pieces.push(bytes.subarray(offset, offset + size));
+  let stdout = "";
+  const output = new Writable({ write(chunk, _encoding, done) { stdout += chunk; done(); } });
+  const diagnostic = new Writable({ write(_chunk, _encoding, done) { done(); } });
+  const code = await bridge(Readable.from(pieces), output, diagnostic, { token, origin });
+  return { code, responses: stdout.trim() ? stdout.trim().split("\n").map(JSON.parse) : [] };
+}
+
+test("a line split into small pieces is relayed whole, and the limit counts the whole line", async (t) => {
+  const fixture = await server(t, (body, response) => json(response, { jsonrpc: "2.0", id: body.id, result: {} }));
+  const ask = { jsonrpc: "2.0", id: 7, method: "tools/call", params: {
+    name: "ask_codebase", arguments: { question: "代".repeat(4000) } } };
+  // 7-byte pieces split the 3-byte characters, and every line spans many pieces.
+  const relayed = await relayInPieces(fixture.origin, [initialize, notification, ask, ping(8)].map(frame).join(""), 7);
+  assert.equal(relayed.code, 0);
+  assert.deepEqual(relayed.responses.map((response) => response.id), ["init", 7, 8]);
+  assert.deepEqual(fixture.requests.at(-2), ask, "the line is reassembled byte for byte");
+
+  const sent = fixture.requests.length;
+  const refused = await relayInPieces(fixture.origin,
+    frame(initialize) + frame(notification) + frame(callOfLength(inputLimit + 1)) + frame(ping(8)), 8192);
+  assert.equal(refused.code, 1);
+  assert.deepEqual(refused.responses.map((response) => response.id), ["init", null]);
+  assert.equal(refused.responses[1].error.data.category, "input");
+  assert.deepEqual(fixture.requests.slice(sent).map((request) => request.method),
+    ["initialize", "notifications/initialized"], "no piece of the oversized line reaches the server");
 });
 
 test("pre-initialize probes are answered without ending the session", async (t) => {
