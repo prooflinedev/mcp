@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { createServer } from "node:http";
+import { dirname, join } from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const binary = process.env.PROOFLINE_MCP_TEST_BIN ?? fileURLToPath(new URL("../src/cli.js", import.meta.url));
+const { bridge } = await import(pathToFileURL(join(dirname(binary), "bridge.js")));
 const token = "test-token-never-print";
 const protocol = "2025-11-25";
 const initialize = { jsonrpc: "2.0", id: "init", method: "initialize", params: {
@@ -17,7 +20,7 @@ const call = { jsonrpc: "2.0", id: 7, method: "tools/call", params: {
 } };
 const json = (response, value) => { response.writeHead(200, { "content-type": "application/json" }); response.end(JSON.stringify(value)); };
 
-async function server(t, responder) {
+async function server(t, responder, options = {}) {
   const requests = [];
   const http = createServer(async (request, response) => {
     let raw = "";
@@ -29,11 +32,12 @@ async function server(t, responder) {
     assert.equal(request.headers.origin, origin);
     if (body.method === "initialize") {
       assert.equal(request.headers["mcp-protocol-version"], undefined);
+      if (options.onInitialize) return options.onInitialize(body, response, request);
       return json(response, { jsonrpc: "2.0", id: body.id, result: { protocolVersion: protocol, capabilities: { tools: {} } } });
     }
     assert.equal(request.headers["mcp-protocol-version"], protocol);
     if (body.method === "notifications/initialized") { response.writeHead(202); return response.end(); }
-    responder(body, response);
+    responder(body, response, request);
   });
   http.listen(0, "127.0.0.1");
   await once(http, "listening");
@@ -42,7 +46,7 @@ async function server(t, responder) {
   return { origin, requests };
 }
 
-async function run(origin, messages, env = {}) {
+function start(origin, env = {}) {
   const child = spawn(process.execPath, [binary], {
     env: { ...process.env, PROOFLINE_TOKEN: token, PROOFLINE_BASE_URL: origin, ...env },
     stdio: ["pipe", "pipe", "pipe"],
@@ -51,10 +55,19 @@ async function run(origin, messages, env = {}) {
   child.stdout.on("data", (chunk) => { stdout += chunk; });
   child.stderr.on("data", (chunk) => { stderr += chunk; });
   child.stdin.on("error", () => {});
-  child.stdin.end(typeof messages === "string" ? messages : messages.map((message) => JSON.stringify(message) + "\n").join(""));
-  const [code] = await once(child, "close");
-  assert.ok(!stdout.includes(token) && !stderr.includes(token));
-  return { code, stderr, responses: stdout.trim() ? stdout.trim().split("\n").map(JSON.parse) : [] };
+  const send = (message) => child.stdin.write(typeof message === "string" ? message : `${JSON.stringify(message)}\n`);
+  const finish = async () => {
+    const [code] = await once(child, "close");
+    assert.ok(!stdout.includes(token) && !stderr.includes(token));
+    return { code, stderr, responses: stdout.trim() ? stdout.trim().split("\n").map(JSON.parse) : [] };
+  };
+  return { child, send, finish };
+}
+
+async function run(origin, messages, env = {}) {
+  const session = start(origin, env);
+  session.child.stdin.end(typeof messages === "string" ? messages : messages.map((message) => JSON.stringify(message) + "\n").join(""));
+  return session.finish();
 }
 
 test("packed stdio bridge preserves tools, untrusted results, incomplete status and tool refusals", async (t) => {
@@ -165,6 +178,192 @@ test("a timed-out response produces a correlated error and leaves stdio open", {
   assert.equal(outcome.responses[1].error.code, -32000);
   assert.equal(outcome.responses[1].error.data.category, "timeout");
   assert.deepEqual(outcome.responses[2], { jsonrpc: "2.0", id: next.id, result: tools });
+  assert.deepEqual(fixture.requests.map((request) => request.method), [
+    "initialize", "notifications/initialized", "tools/call", "tools/list",
+  ]);
+});
+
+test("notifications/cancelled aborts an in-flight request without emitting a response", { timeout: 5_000 }, async (t) => {
+  const tools = { tools: [] };
+  const started = Promise.withResolvers();
+  const aborted = Promise.withResolvers();
+  const fixture = await server(t, (body, response) => {
+    if (body.method === "tools/call") {
+      started.resolve();
+      response.on("close", () => { if (!response.writableEnded) aborted.resolve(); });
+      return;
+    }
+    json(response, { jsonrpc: "2.0", id: body.id, result: tools });
+  });
+  const session = start(fixture.origin);
+  session.send(initialize);
+  session.send(notification);
+  session.send(call);
+  await started.promise;
+  session.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: call.id, reason: "user aborted" } });
+  session.send({ jsonrpc: "2.0", id: 8, method: "tools/list" });
+  session.child.stdin.end();
+  await aborted.promise;
+  const outcome = await session.finish();
+  assert.equal(outcome.code, 0);
+  assert.equal(outcome.stderr, "");
+  assert.equal(outcome.responses.length, 2);
+  assert.equal(outcome.responses[0].id, "init");
+  assert.deepEqual(outcome.responses[1], { jsonrpc: "2.0", id: 8, result: tools });
+  assert.deepEqual(fixture.requests.map((request) => request.method), [
+    "initialize", "notifications/initialized", "tools/call", "tools/list",
+  ]);
+});
+
+test("notifications/cancelled enforces strict requestId type matching and ignores late cancellations", { timeout: 5_000 }, async (t) => {
+  const tools = { tools: [] };
+  const result = { content: [{ type: "text", text: "ok" }] };
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let aborted = false;
+  const fixture = await server(t, async (body, response) => {
+    if (body.method === "tools/call") {
+      started.resolve();
+      response.on("close", () => { if (!response.writableEnded) aborted = true; });
+      await release.promise;
+      return json(response, { jsonrpc: "2.0", id: body.id, result });
+    }
+    json(response, { jsonrpc: "2.0", id: body.id, result: tools });
+  });
+  const session = start(fixture.origin);
+  let callDone = Promise.withResolvers();
+  let seen = "";
+  session.child.stdout.on("data", (chunk) => {
+    seen += chunk;
+    if (seen.includes(`"id":${call.id}`)) callDone.resolve();
+  });
+  session.send(initialize);
+  session.send(notification);
+  session.send(call);
+  await started.promise;
+  // String "7" must not cancel numeric id 7; malformed params must also be ignored locally.
+  session.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: String(call.id) } });
+  session.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: {} });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(aborted, false);
+  release.resolve();
+  await callDone.promise;
+  // Late cancellation after completion must be ignored locally and never reach the server.
+  session.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: call.id } });
+  session.send({ jsonrpc: "2.0", id: 8, method: "tools/list" });
+  session.child.stdin.end();
+  const outcome = await session.finish();
+  assert.equal(outcome.code, 0);
+  assert.equal(outcome.stderr, "");
+  assert.equal(outcome.responses.length, 3);
+  assert.deepEqual(outcome.responses[1], { jsonrpc: "2.0", id: call.id, result });
+  assert.deepEqual(outcome.responses[2], { jsonrpc: "2.0", id: 8, result: tools });
+  assert.deepEqual(fixture.requests.map((request) => request.method), [
+    "initialize", "notifications/initialized", "tools/call", "tools/list",
+  ]);
+});
+
+test("notifications/cancelled does not cancel initialize", { timeout: 5_000 }, async (t) => {
+  const tools = { tools: [] };
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let aborted = false;
+  const fixture = await server(t, (body, response) => json(response, { jsonrpc: "2.0", id: body.id, result: tools }), {
+    onInitialize: async (body, response) => {
+      started.resolve();
+      response.on("close", () => { if (!response.writableEnded) aborted = true; });
+      await release.promise;
+      json(response, { jsonrpc: "2.0", id: body.id, result: { protocolVersion: protocol, capabilities: { tools: {} } } });
+    },
+  });
+  const session = start(fixture.origin);
+  session.send(initialize);
+  await started.promise;
+  session.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: initialize.id } });
+  session.send(notification);
+  session.send({ jsonrpc: "2.0", id: 3, method: "tools/list" });
+  session.child.stdin.end();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(aborted, false);
+  release.resolve();
+  const outcome = await session.finish();
+  assert.equal(outcome.code, 0);
+  assert.equal(outcome.stderr, "");
+  assert.equal(outcome.responses.length, 2);
+  assert.equal(outcome.responses[0].id, initialize.id);
+  assert.deepEqual(outcome.responses[1], { jsonrpc: "2.0", id: 3, result: tools });
+  assert.deepEqual(fixture.requests.map((request) => request.method), [
+    "initialize", "notifications/initialized", "tools/list",
+  ]);
+});
+
+test("queued invalid frames fail only after the in-flight response is sent", { timeout: 5_000 }, async (t) => {
+  for (const [name, badFrame, code, category] of [
+    ["invalid json", "{\n", -32700, "jsonrpc"],
+    ["oversize frame", `${" ".repeat(8193)}\n`, -32600, "input"],
+  ]) {
+    await t.test(name, async (t) => {
+      const result = { content: [{ type: "text", text: "ok" }] };
+      const started = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      const fixture = await server(t, async (body, response) => {
+        started.resolve();
+        await release.promise;
+        json(response, { jsonrpc: "2.0", id: body.id, result });
+      });
+      const session = start(fixture.origin);
+      session.send(initialize);
+      session.send(notification);
+      session.send(call);
+      await started.promise;
+      session.send(badFrame);
+      session.child.stdin.end();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      release.resolve();
+      const outcome = await session.finish();
+      assert.equal(outcome.code, 1);
+      assert.equal(outcome.responses.length, 3);
+      assert.deepEqual(outcome.responses[1], { jsonrpc: "2.0", id: call.id, result });
+      assert.equal(outcome.responses[2].id, null);
+      assert.equal(outcome.responses[2].error.code, code);
+      assert.equal(outcome.responses[2].error.data.category, category);
+    });
+  }
+});
+
+test("a frame arriving while stdout is paused on drain is never dropped", { timeout: 5_000 }, async (t) => {
+  const tools = { tools: [] };
+  const result = { content: [{ type: "text", text: "ok" }] };
+  const fixture = await server(t, (body, response) => json(response, {
+    jsonrpc: "2.0", id: body.id, result: body.method === "tools/list" ? tools : result,
+  }));
+  const input = new PassThrough();
+  const output = new EventEmitter();
+  const paused = Promise.withResolvers();
+  let stdout = "", stderr = "";
+  output.write = (chunk) => {
+    stdout += chunk;
+    if (chunk.includes(`"id":${call.id}`)) {
+      paused.resolve();
+      return false;
+    }
+    return true;
+  };
+  const diagnostic = { write(chunk) { stderr += chunk; } };
+  const done = bridge(input, output, diagnostic, { token, origin: fixture.origin });
+  input.write(`${JSON.stringify(initialize)}\n${JSON.stringify(notification)}\n${JSON.stringify(call)}\n`);
+  await paused.promise;
+  // Write the next request while send() is suspended on drain and pending iterator.next() resolves.
+  input.end(`${JSON.stringify({ jsonrpc: "2.0", id: 8, method: "tools/list" })}\n`);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  output.emit("drain");
+  const code = await done;
+  const responses = stdout.trim() ? stdout.trim().split("\n").map(JSON.parse) : [];
+  assert.equal(code, 0);
+  assert.equal(stderr, "");
+  assert.equal(responses.length, 3);
+  assert.deepEqual(responses[1], { jsonrpc: "2.0", id: call.id, result });
+  assert.deepEqual(responses[2], { jsonrpc: "2.0", id: 8, result: tools });
   assert.deepEqual(fixture.requests.map((request) => request.method), [
     "initialize", "notifications/initialized", "tools/call", "tools/list",
   ]);

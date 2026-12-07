@@ -56,9 +56,10 @@ async function send(output, message) {
   if (!output.write(`${JSON.stringify(message)}\n`)) await once(output, "drain");
 }
 
-async function post(frame, config, protocol, notification) {
+async function post(frame, config, protocol, notification, cancelSignal) {
   let response;
-  const signal = AbortSignal.timeout(REQUEST_TIMEOUT);
+  const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT);
+  const signal = cancelSignal ? AbortSignal.any([timeoutSignal, cancelSignal]) : timeoutSignal;
   try {
     response = await fetch(`${config.origin}/mcp`, {
       method: "POST",
@@ -91,17 +92,40 @@ async function post(frame, config, protocol, notification) {
         chunks.push(chunk);
       }
     }
+    if (cancelSignal?.aborted) throw new BridgeError("cancelled");
     if (notification) return;
     try {
       return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
     } catch { throw new BridgeError("response"); }
   } catch (error) {
+    if (cancelSignal?.aborted) throw new BridgeError("cancelled");
     if (error instanceof BridgeError) throw error;
-    if (signal.aborted || TRANSPORT_TIMEOUTS.has(error.cause?.code ?? error.code)) {
+    if (timeoutSignal.aborted || TRANSPORT_TIMEOUTS.has(error.cause?.code ?? error.code)) {
       throw new BridgeError("timeout");
     }
     throw new BridgeError("transport");
   }
+}
+
+function parse(frame) {
+  let message;
+  try {
+    message = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(frame));
+  } catch { throw new BridgeError("jsonrpc", -32700); }
+  if (!object(message) || message.jsonrpc !== "2.0" || typeof message.method !== "string" ||
+      !message.method || "result" in message || "error" in message ||
+      ("id" in message && !identity(message.id)) ||
+      ("params" in message && !object(message.params) && !Array.isArray(message.params))) {
+    throw new BridgeError("jsonrpc", -32600);
+  }
+  return message;
+}
+
+function cancellation(frame) {
+  let message;
+  try { message = parse(frame); } catch { return null; }
+  if ("id" in message || message.method !== "notifications/cancelled") return null;
+  return { requestId: object(message.params) && identity(message.params.requestId) ? message.params.requestId : null };
 }
 
 function failure(error, id) {
@@ -117,18 +141,35 @@ export async function bridge(input, output, diagnostic, config) {
   let ready = false;
   let id = null;
   let notification = false;
+  const iterator = frames(input);
+  let pending = null;
+  let queued = null;
+  let ended = false;
+  const peek = () => {
+    if (!pending) {
+      pending = iterator.next().then(
+        (result) => (result.done ? { status: "done" } : { status: "value", value: result.value }),
+        (error) => ({ status: "error", error }),
+      );
+    }
+    return pending;
+  };
   try {
-    for await (const frame of frames(input)) {
-      let request;
-      try {
-        request = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(frame));
-      } catch { throw new BridgeError("jsonrpc", -32700); }
-      if (!object(request) || request.jsonrpc !== "2.0" || typeof request.method !== "string" ||
-          !request.method || "result" in request || "error" in request ||
-          ("id" in request && !identity(request.id)) ||
-          ("params" in request && !object(request.params) && !Array.isArray(request.params))) {
-        throw new BridgeError("jsonrpc", -32600);
+    while (true) {
+      let item;
+      if (queued) {
+        item = queued;
+        queued = null;
+      } else if (ended) {
+        break;
+      } else {
+        item = await peek();
+        pending = null;
       }
+      if (item.status === "done") break;
+      if (item.status === "error") throw item.error;
+      const frame = item.value;
+      const request = parse(frame);
       notification = !("id" in request);
       id = notification ? null : request.id;
       const initializing = request.method === "initialize";
@@ -148,10 +189,58 @@ export async function bridge(input, output, diagnostic, config) {
         notification = false;
         continue;
       }
+      if (notification && request.method === "notifications/cancelled") {
+        id = null;
+        notification = false;
+        continue;
+      }
       let response;
       try {
-        response = await post(frame, config, protocol, notification);
+        if (ready && !notification && !initializing) {
+          const cancel = new AbortController();
+          const settled = post(frame, config, protocol, notification, cancel.signal).then(
+            (value) => ({ source: "post", ok: true, value }),
+            (error) => ({ source: "post", ok: false, error }),
+          );
+          let outcome;
+          while (true) {
+            if (queued || ended || cancel.signal.aborted) {
+              outcome = await settled;
+              break;
+            }
+            const event = await Promise.race([
+              settled,
+              peek().then((next) => ({ source: "input", next })),
+            ]);
+            if (event.source === "post") {
+              outcome = event;
+              break;
+            }
+            pending = null;
+            if (event.next.status === "done") {
+              ended = true;
+              continue;
+            }
+            if (event.next.status === "value") {
+              const cancelNotice = cancellation(event.next.value);
+              if (cancelNotice) {
+                if (cancelNotice.requestId === id) cancel.abort();
+                continue;
+              }
+            }
+            queued = event.next;
+          }
+          if (!outcome.ok) throw outcome.error;
+          response = outcome.value;
+        } else {
+          response = await post(frame, config, protocol, notification);
+        }
       } catch (error) {
+        if (!notification && error instanceof BridgeError && error.category === "cancelled") {
+          id = null;
+          notification = false;
+          continue;
+        }
         if (notification || !(error instanceof BridgeError) || error.category !== "timeout") throw error;
         await send(output, failure(error, id));
         id = null;
