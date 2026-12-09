@@ -3,7 +3,7 @@
   "name": "io.github.prooflinedev/proofline",
   "title": "Proofline",
   "description": "Set up Proofline, read and change settings with admin approval, and read, request and fix reviews.",
-  "version": "0.1.1",
+  "version": "0.1.7",
   "websiteUrl": "https://proofline.sh",
   "remotes": [
     {

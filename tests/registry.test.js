@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 const entry = JSON.parse(readFileSync(new URL("../server.json", import.meta.url), "utf8"));
+const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 
 test("the registry entry says what an agent can do within the registry's limit", () => {
   const { description } = entry;
@@ -17,5 +18,6 @@ test("the registry entry says what an agent can do within the registry's limit",
 
 test("the registry entry names the hosted endpoint", () => {
   assert.match(entry.version, /^\d+\.\d+\.\d+$/);
+  assert.equal(entry.version, pkg.version);
   assert.deepEqual(entry.remotes, [{ type: "streamable-http", url: "https://proofline.sh/mcp" }]);
 });
