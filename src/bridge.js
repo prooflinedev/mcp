@@ -19,7 +19,7 @@ class BridgeError extends Error {
 
 export function configuration(env) {
   const token = env.PROOFLINE_TOKEN;
-  if (!token || /[\s\x00-\x1f\x7f]/u.test(token)) {
+  if (!token || /[^\x21-\x7e]/u.test(token)) {
     throw new BridgeError("configuration: set PROOFLINE_TOKEN");
   }
   const raw = env.PROOFLINE_BASE_URL ?? "https://proofline.sh";
