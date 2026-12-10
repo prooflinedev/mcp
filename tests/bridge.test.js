@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { configuration } from "../src/bridge.js";
 
 const binary = process.env.PROOFLINE_MCP_TEST_BIN ?? fileURLToPath(new URL("../src/cli.js", import.meta.url));
 const token = "test-token-never-print";
@@ -107,12 +108,24 @@ test("invalid frames and lifecycle never reach the server", async (t) => {
   assert.equal(early.code, 0, "a lifecycle refusal is not fatal");
   assert.equal(early.responses[0].error.data.category, "lifecycle");
   assert.equal(fixture.requests.length, 0);
-  for (const env of [{ PROOFLINE_TOKEN: "" }, { PROOFLINE_BASE_URL: "http://example.com" }, { PROOFLINE_BASE_URL: "https://user:private-upstream-canary@example.com" }]) {
+  for (const env of [{ PROOFLINE_TOKEN: "" }, { PROOFLINE_TOKEN: "plp_canary\u200b" }, { PROOFLINE_TOKEN: "plp_canaryé" }, { PROOFLINE_BASE_URL: "http://example.com" }, { PROOFLINE_BASE_URL: "https://user:private-upstream-canary@example.com" }]) {
     const outcome = await run(fixture.origin, "", env);
     assert.equal(outcome.code, 1);
     assert.equal(outcome.responses.length, 0);
     assert.ok(!outcome.stderr.includes("private-upstream-canary"));
+    assert.ok(!outcome.stderr.includes("plp_canary"));
   }
+});
+
+test("configuration rejects tokens that cannot be sent in an Authorization header", () => {
+  for (const token of ["plp_abc\u200b", "plp_abcé", "plp_abc\u00a0token", "plp abc", "plp_abc\x7f"]) {
+    assert.throws(() => configuration({ PROOFLINE_TOKEN: token }), (error) => {
+      assert.equal(error.category, "configuration: set PROOFLINE_TOKEN");
+      assert.ok(!error.message.includes(token));
+      return true;
+    });
+  }
+  assert.equal(configuration({ PROOFLINE_TOKEN: "plp_ABC-123_~!" }).token, "plp_ABC-123_~!");
 });
 
 test("pre-initialize probes are answered without ending the session", async (t) => {
