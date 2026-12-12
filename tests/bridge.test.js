@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
+import { dirname, join } from "node:path";
+import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const binary = process.env.PROOFLINE_MCP_TEST_BIN ?? fileURLToPath(new URL("../src/cli.js", import.meta.url));
+const { bridge, configuration } = await import(pathToFileURL(join(dirname(binary), "bridge.js")).href);
 const token = "test-token-never-print";
 const protocol = "2025-11-25";
 const initialize = { jsonrpc: "2.0", id: "init", method: "initialize", params: {
@@ -168,4 +171,60 @@ test("a timed-out response produces a correlated error and leaves stdio open", {
   assert.deepEqual(fixture.requests.map((request) => request.method), [
     "initialize", "notifications/initialized", "tools/call", "tools/list",
   ]);
+});
+
+test("closed or errored output pipes stop the bridge without hanging or uncaught errors", { timeout: 5_000 }, async (t) => {
+  await t.test("output destroyed while buffered under backpressure", async (t) => {
+    const large = { tools: [{ name: "x", description: "a".repeat(2048) }] };
+    const fixture = await server(t, (body, response) => json(response, { jsonrpc: "2.0", id: body.id, result: large }));
+    const input = new PassThrough();
+    let writes = 0;
+    const output = new Writable({
+      highWaterMark: 16,
+      write(_chunk, _encoding, callback) {
+        writes += 1;
+        if (writes === 1) {
+          callback();
+          return;
+        }
+        // Leave the second write unconsumed and close the stream without emitting drain.
+        queueMicrotask(() => output.destroy());
+      },
+    });
+    let stderr = "";
+    const diagnostic = new Writable({
+      write(chunk, _encoding, callback) {
+        stderr += chunk;
+        callback();
+      },
+    });
+    const config = configuration({ PROOFLINE_TOKEN: token, PROOFLINE_BASE_URL: fixture.origin });
+    const pending = bridge(input, output, diagnostic, config);
+    input.write(`${JSON.stringify(initialize)}\n`);
+    input.write(`${JSON.stringify(notification)}\n`);
+    input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" })}\n`);
+    const code = await pending;
+    input.destroy();
+    assert.equal(code, 1);
+    assert.equal(stderr, "Proofline MCP transport failure.\n");
+    assert.ok(!stderr.includes(token));
+  });
+
+  await t.test("broken stdout pipe exits cleanly while stdin remains open", async (t) => {
+    const fixture = await server(t, (body, response) => json(response, { jsonrpc: "2.0", id: body.id, result: { tools: [] } }));
+    const child = spawn(process.execPath, [binary], {
+      env: { ...process.env, PROOFLINE_TOKEN: token, PROOFLINE_BASE_URL: fixture.origin },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.stdin.on("error", () => {});
+    child.stdout.destroy();
+    child.stdin.write(`${JSON.stringify(initialize)}\n`);
+    const [code] = await once(child, "close");
+    child.stdin.destroy();
+    assert.equal(code, 1);
+    assert.equal(stderr, "Proofline MCP transport failure.\n");
+    assert.ok(!stderr.includes(token));
+  });
 });

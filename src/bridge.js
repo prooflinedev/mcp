@@ -1,5 +1,3 @@
-import { once } from "node:events";
-
 export const PROTOCOL = "2025-11-25";
 const REQUEST_LIMIT = 8192;
 const RESPONSE_LIMIT = 8 * 1024 * 1024;
@@ -52,8 +50,34 @@ async function* frames(input) {
   if (pending.length) throw new BridgeError("input", -32600);
 }
 
-async function send(output, message) {
-  if (!output.write(`${JSON.stringify(message)}\n`)) await once(output, "drain");
+function send(output, message, isBroken) {
+  if (isBroken?.() || output.destroyed || output.writableEnded || output.errored) {
+    return Promise.reject(new BridgeError("transport"));
+  }
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      output.off?.("drain", onDrain);
+      output.off?.("error", onFail);
+      output.off?.("close", onFail);
+    };
+    const onDrain = () => { cleanup(); resolve(); };
+    const onFail = () => { cleanup(); reject(new BridgeError("transport")); };
+    output.on?.("error", onFail);
+    output.on?.("close", onFail);
+    let flushed = false;
+    try {
+      flushed = output.write(`${JSON.stringify(message)}\n`);
+    } catch {
+      onFail();
+      return;
+    }
+    if (isBroken?.() || output.destroyed || output.errored) {
+      onFail();
+      return;
+    }
+    if (flushed) onDrain();
+    else output.on?.("drain", onDrain);
+  });
 }
 
 async function post(frame, config, protocol, notification) {
@@ -117,8 +141,23 @@ export async function bridge(input, output, diagnostic, config) {
   let ready = false;
   let id = null;
   let notification = false;
+  let outputBroken = Boolean(output.destroyed || output.writableEnded || output.errored);
+  let rejectOutput;
+  const outputFailed = new Promise((_, reject) => { rejectOutput = reject; });
+  outputFailed.catch(() => {});
+  const failOutput = () => {
+    outputBroken = true;
+    rejectOutput(new BridgeError("transport"));
+  };
+  output.on?.("error", failOutput);
+  output.on?.("close", failOutput);
+  const iterator = frames(input);
   try {
-    for await (const frame of frames(input)) {
+    while (true) {
+      if (outputBroken) throw new BridgeError("transport");
+      const step = await Promise.race([iterator.next(), outputFailed]);
+      if (step.done) break;
+      const frame = step.value;
       let request;
       try {
         request = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(frame));
@@ -142,7 +181,7 @@ export async function bridge(input, output, diagnostic, config) {
         // a negotiated version, so an early ping is answered here.
         if (!notification) {
           await send(output, !protocol && request.method === "ping" ?
-            { jsonrpc: "2.0", id, result: {} } : failure(new BridgeError("lifecycle"), id));
+            { jsonrpc: "2.0", id, result: {} } : failure(new BridgeError("lifecycle"), id), () => outputBroken);
         }
         id = null;
         notification = false;
@@ -150,10 +189,10 @@ export async function bridge(input, output, diagnostic, config) {
       }
       let response;
       try {
-        response = await post(frame, config, protocol, notification);
+        response = await Promise.race([post(frame, config, protocol, notification), outputFailed]);
       } catch (error) {
-        if (notification || !(error instanceof BridgeError) || error.category !== "timeout") throw error;
-        await send(output, failure(error, id));
+        if (outputBroken || notification || !(error instanceof BridgeError) || error.category !== "timeout") throw error;
+        await send(output, failure(error, id), () => outputBroken);
         id = null;
         continue;
       }
@@ -169,7 +208,7 @@ export async function bridge(input, output, diagnostic, config) {
           if (response.result.protocolVersion !== PROTOCOL) throw new BridgeError("lifecycle");
           protocol = PROTOCOL;
         }
-        await send(output, response);
+        await send(output, response, () => outputBroken);
       }
       if (initialized) ready = true;
       id = null;
@@ -178,12 +217,16 @@ export async function bridge(input, output, diagnostic, config) {
     return 0;
   } catch (error) {
     const safe = error instanceof BridgeError ? error : new BridgeError("transport");
-    if (!notification) {
+    if (!notification && !outputBroken) {
       try {
-        await send(output, failure(safe, id));
+        await send(output, failure(safe, id), () => outputBroken);
       } catch { /* A closed output cannot receive the failure. */ }
     }
-    diagnostic.write(`${safe.message}\n`);
+    try { diagnostic.write(`${safe.message}\n`); } catch { /* Ignore closed stderr. */ }
     return 1;
+  } finally {
+    output.off?.("error", failOutput);
+    output.off?.("close", failOutput);
+    try { await iterator.return?.(); } catch { /* Input stream already closed. */ }
   }
 }
