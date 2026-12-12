@@ -11,6 +11,8 @@ if (args.length === 1 && args[0] === "--help") {
   console.error("Unknown arguments. Run proofline-mcp --help.");
   process.exitCode = 1;
 } else {
+  process.stdout.on("error", () => {});
+  process.stderr.on("error", () => {});
   try {
     const config = configuration(process.env);
     process.exitCode = await bridge(process.stdin, process.stdout, process.stderr, config);
