@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { retryAfterSeconds } from "../src/bridge.js";
 
 const binary = process.env.PROOFLINE_MCP_TEST_BIN ?? fileURLToPath(new URL("../src/cli.js", import.meta.url));
 const token = "test-token-never-print";
@@ -74,10 +75,10 @@ test("packed stdio bridge preserves tools, untrusted results, incomplete status 
 });
 
 test("HTTP refusals, redirects and malformed responses fail once without leaking bodies", async (t) => {
-  for (const mode of ["503", "302", "wrong-id", "sse", "session", "oversize"]) {
+  for (const mode of ["500", "302", "wrong-id", "sse", "session", "oversize"]) {
     await t.test(mode, async (t) => {
       const fixture = await server(t, (body, response) => {
-        if (mode === "503" || mode === "302") {
+        if (mode === "500" || mode === "302") {
           response.writeHead(Number(mode), { Location: "https://must-not-follow.invalid", "Retry-After": "0" });
           return response.end("private-upstream-canary");
         }
@@ -168,4 +169,50 @@ test("a timed-out response produces a correlated error and leaves stdio open", {
   assert.deepEqual(fixture.requests.map((request) => request.method), [
     "initialize", "notifications/initialized", "tools/call", "tools/list",
   ]);
+});
+
+test("a 429 or 503 answers only the throttled request, carries Retry-After and keeps the session", async (t) => {
+  const later = new Date(Date.now() + 120_000).toUTCString();
+  for (const [status, header, expected] of [[429, "7", 7], [503, later, "date"], [503, "soon", undefined], [429, undefined, undefined]]) {
+    await t.test(`${status} ${header ?? "no Retry-After"}`, async (t) => {
+      const throttled = { ...call, id: "throttled" };
+      const next = { jsonrpc: "2.0", id: 8, method: "tools/list" };
+      const tools = { tools: [] };
+      const fixture = await server(t, (body, response) => {
+        if (body.id === throttled.id) {
+          response.writeHead(status, { "content-type": "application/problem+json", ...(header ? { "Retry-After": header } : {}) });
+          return response.end("private-upstream-canary");
+        }
+        json(response, { jsonrpc: "2.0", id: body.id, result: tools });
+      });
+      const outcome = await run(fixture.origin, [initialize, notification, throttled, next]);
+      assert.equal(outcome.code, 0, "a transient refusal is not fatal");
+      assert.equal(outcome.stderr, "");
+      const failure = outcome.responses[1];
+      assert.equal(failure.id, throttled.id);
+      assert.equal(failure.error.code, -32000);
+      assert.equal(failure.error.data.category, "http");
+      assert.equal(failure.error.data.http_status, status);
+      if (expected === "date") assert.ok(failure.error.data.retry_after > 100 && failure.error.data.retry_after <= 120);
+      else if (expected === undefined) assert.ok(!("retry_after" in failure.error.data));
+      else assert.equal(failure.error.data.retry_after, expected);
+      assert.deepEqual(outcome.responses[2], { jsonrpc: "2.0", id: next.id, result: tools });
+      // Never retries: the throttled call reached the server exactly once.
+      assert.deepEqual(fixture.requests.map((request) => request.id ?? request.method),
+        ["init", "notifications/initialized", "throttled", 8]);
+      assert.ok(!JSON.stringify(outcome).includes("private-upstream-canary"));
+    });
+  }
+});
+
+test("Retry-After parsing accepts delta-seconds and HTTP-dates and refuses anything else", () => {
+  const now = Date.parse("Sun, 20 Dec 2026 10:00:00 GMT");
+  assert.equal(retryAfterSeconds("0", now), 0);
+  assert.equal(retryAfterSeconds(" 30 ", now), 30);
+  assert.equal(retryAfterSeconds("Sun, 20 Dec 2026 10:01:30 GMT", now), 90);
+  assert.equal(retryAfterSeconds("Sun, 20 Dec 2026 09:00:00 GMT", now), 0, "a past date means now");
+  assert.equal(retryAfterSeconds("99999999", now), 86_400, "capped at a day");
+  for (const bad of [undefined, null, "", "-1", "1.5", "1e3", "soon", "Infinity", "20 Dec 2026", "Sun, 32 Dec 2026 10:00:00 GMT"]) {
+    assert.equal(retryAfterSeconds(bad, now), undefined, String(bad));
+  }
 });
