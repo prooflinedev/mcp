@@ -6,6 +6,8 @@ import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 
 const binary = process.env.PROOFLINE_MCP_TEST_BIN ?? fileURLToPath(new URL("../src/cli.js", import.meta.url));
 const { bridge } = await import(pathToFileURL(join(dirname(binary), "bridge.js")));
@@ -367,4 +369,146 @@ test("a frame arriving while stdout is paused on drain is never dropped", { time
   assert.deepEqual(fixture.requests.map((request) => request.method), [
     "initialize", "notifications/initialized", "tools/call", "tools/list",
   ]);
+});
+
+const cancelled = (requestId) => ({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId } });
+const lines = (...messages) => messages.map((message) => `${JSON.stringify(message)}\n`).join("");
+
+/** Runs the bridge in process against a stubbed fetch, for tests that need exact timing. */
+function embedded(t, onCall) {
+  const input = new PassThrough();
+  const session = { input, stdout: "", stderr: "", requests: [] };
+  const reply = (id, result = {}) => new Response(JSON.stringify({ jsonrpc: "2.0", id, result }), {
+    headers: { "content-type": "application/json" },
+  });
+  t.mock.method(globalThis, "fetch", async (_url, options) => {
+    const body = JSON.parse(options.body.toString());
+    session.requests.push(body.id ?? body.method);
+    if (body.method === "initialize") return reply(body.id, { protocolVersion: protocol });
+    if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+    return onCall(body, options, reply);
+  });
+  session.done = bridge(input, { write(chunk) { session.stdout += chunk; return true; } },
+    { write(chunk) { session.stderr += chunk; } }, { token, origin: "http://127.0.0.1" });
+  session.ids = () => session.stdout.trim().split("\n").map((line) => JSON.parse(line).id);
+  return session;
+}
+
+test("notifications/cancelled reaches the active request behind pipelined frames", { timeout: 5_000 }, async (t) => {
+  const started = Promise.withResolvers();
+  const aborted = Promise.withResolvers();
+  const fixture = await server(t, (body, response) => {
+    if (body.id === call.id) {
+      started.resolve();
+      response.on("close", () => { if (!response.writableEnded) aborted.resolve(); });
+      return;
+    }
+    json(response, { jsonrpc: "2.0", id: body.id, result: {} });
+  });
+  const session = start(fixture.origin);
+  session.send(lines(initialize, notification, call));
+  await started.promise;
+  session.send(lines({ ...call, id: 8 }, { ...call, id: 9 }, cancelled(call.id)));
+  await aborted.promise;
+  session.child.stdin.end();
+  const outcome = await session.finish();
+  assert.equal(outcome.code, 0);
+  assert.deepEqual(outcome.responses.map((response) => response.id), ["init", 8, 9]);
+});
+
+test("cancelling a waiting request drops it before it reaches the server", { timeout: 5_000 }, async (t) => {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const session = embedded(t, async (body, _options, reply) => {
+    if (body.id === call.id) { started.resolve(); await release.promise; }
+    return reply(body.id);
+  });
+  session.input.write(lines(initialize, notification, call, { ...call, id: 8 }, cancelled("8"), cancelled(8), { ...call, id: 9 }));
+  session.input.end();
+  await started.promise;
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  release.resolve();
+  assert.equal(await session.done, 0);
+  assert.deepEqual(session.requests, ["init", "notifications/initialized", call.id, 9]);
+  assert.deepEqual(session.ids(), ["init", call.id, 9]);
+});
+
+test("more pipelined requests than the queue holds are all answered in order", { timeout: 5_000 }, async (t) => {
+  const session = embedded(t, (body, _options, reply) => reply(body.id));
+  const ids = Array.from({ length: 200 }, (_, index) => index);
+  session.input.end(lines(initialize, notification, ...ids.map((id) => ({ ...call, id }))));
+  assert.equal(await session.done, 0);
+  assert.deepEqual(session.ids(), ["init", ...ids]);
+});
+
+test("a cancellation read as the response completes still suppresses it", { timeout: 20_000 }, async (t) => {
+  let accepted = 0;
+  // Finish the body at every nearby tick so that some runs land between the
+  // response completing and the bridge consuming it.
+  for (let ticks = 0; ticks < 5; ticks += 1) {
+    for (let turns = 0; turns < 20; turns += 1) {
+      const settled = Promise.withResolvers();
+      let signal;
+      const session = embedded(t, (body, options) => {
+        signal = options.signal;
+        return { status: 200, headers: new Headers({ "content-type": "application/json" }), body: {
+          async *[Symbol.asyncIterator]() {
+            yield Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }));
+            session.input.write(lines(cancelled(body.id)));
+            for (let i = 0; i < ticks; i += 1) await new Promise((resolve) => process.nextTick(resolve));
+            for (let i = 0; i < turns; i += 1) await null;
+            settled.resolve();
+          },
+        } };
+      });
+      session.input.write(lines(initialize, notification, call));
+      await settled.promise;
+      await new Promise((resolve) => setImmediate(resolve));
+      session.input.end();
+      assert.equal(await session.done, 0);
+      if (signal.aborted) {
+        accepted += 1;
+        assert.deepEqual(session.ids(), ["init"], `answered after cancellation (${ticks} ticks, ${turns} turns)`);
+      }
+      t.mock.restoreAll();
+    }
+  }
+  assert.ok(accepted > 0, "no run accepted the cancellation");
+});
+
+test("unmatched cancellations do not accumulate while a request is in flight", { timeout: 20_000 }, async (t) => {
+  setFlagsFromString("--expose-gc");
+  const collect = runInNewContext("gc");
+  const heap = () => { collect(); return process.memoryUsage().heapUsed; };
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const session = embedded(t, async (body, _options, reply) => {
+    started.resolve();
+    await release.promise;
+    return reply(body.id);
+  });
+  session.input.write(lines(initialize, notification, call));
+  await started.promise;
+  const block = lines(cancelled("unknown")).repeat(1_000);
+  const before = heap();
+  for (let sent = 0; sent < 40; sent += 1) {
+    if (!session.input.write(block)) await once(session.input, "drain");
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  const retained = heap() - before;
+  release.resolve();
+  session.input.end();
+  assert.equal(await session.done, 0);
+  assert.ok(retained < 4 * 1024 * 1024, `retained ${retained} bytes after 40,000 notices`);
+});
+
+test("a fatal error releases input that the client keeps open", { timeout: 5_000 }, async (t) => {
+  for (const [name, frame] of [["parse error", "{\n"], ["transport error with a pending read", lines(call)]]) {
+    await t.test(name, async (t) => {
+      const session = embedded(t, async () => { throw new TypeError("fetch failed"); });
+      session.input.write(lines(initialize, notification) + frame);
+      assert.equal(await session.done, 1);
+      assert.equal(session.input.destroyed, true);
+    });
+  }
 });

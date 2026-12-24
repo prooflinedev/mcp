@@ -2,6 +2,7 @@ import { once } from "node:events";
 
 export const PROTOCOL = "2025-11-25";
 const REQUEST_LIMIT = 8192;
+const QUEUE_LIMIT = 64;
 const RESPONSE_LIMIT = 8 * 1024 * 1024;
 const REQUEST_TIMEOUT = 35_000;
 const TRANSPORT_TIMEOUTS = new Set(["UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "ETIMEDOUT"]);
@@ -128,6 +129,18 @@ function cancellation(frame) {
   return { requestId: object(message.params) && identity(message.params.requestId) ? message.params.requestId : null };
 }
 
+/** Drops a request that was cancelled before it was forwarded. */
+function withdraw(queue, requestId) {
+  const index = queue.findIndex((item) => {
+    if (item.status !== "value") return false;
+    try {
+      const message = parse(item.value);
+      return "id" in message && message.id === requestId && message.method !== "initialize";
+    } catch { return false; }
+  });
+  if (index !== -1) queue.splice(index, 1);
+}
+
 function failure(error, id) {
   return { jsonrpc: "2.0", id, error: {
     code: error.code, message: error.message,
@@ -143,7 +156,7 @@ export async function bridge(input, output, diagnostic, config) {
   let notification = false;
   const iterator = frames(input);
   let pending = null;
-  let queued = null;
+  const queue = [];
   let ended = false;
   const peek = () => {
     if (!pending) {
@@ -157,9 +170,8 @@ export async function bridge(input, output, diagnostic, config) {
   try {
     while (true) {
       let item;
-      if (queued) {
-        item = queued;
-        queued = null;
+      if (queue.length) {
+        item = queue.shift();
       } else if (ended) {
         break;
       } else {
@@ -198,38 +210,33 @@ export async function bridge(input, output, diagnostic, config) {
       try {
         if (ready && !notification && !initializing) {
           const cancel = new AbortController();
+          let outcome = null;
+          let wake;
+          // One reaction for the whole request: racing `settled` per frame
+          // would retain a reaction per frame until the request finishes.
           const settled = post(frame, config, protocol, notification, cancel.signal).then(
-            (value) => ({ source: "post", ok: true, value }),
-            (error) => ({ source: "post", ok: false, error }),
+            (value) => { outcome = { ok: true, value }; wake?.(null); },
+            (error) => { outcome = { ok: false, error }; wake?.(null); },
           );
-          let outcome;
-          while (true) {
-            if (queued || ended || cancel.signal.aborted) {
-              outcome = await settled;
-              break;
-            }
-            const event = await Promise.race([
-              settled,
-              peek().then((next) => ({ source: "input", next })),
-            ]);
-            if (event.source === "post") {
-              outcome = event;
-              break;
-            }
+          while (!outcome && !ended && !cancel.signal.aborted && queue.length < QUEUE_LIMIT) {
+            const next = await new Promise((resolve) => {
+              wake = resolve;
+              peek().then(resolve);
+            });
+            if (!next) break;
             pending = null;
-            if (event.next.status === "done") {
+            if (next.status === "done") {
               ended = true;
-              continue;
+              break;
             }
-            if (event.next.status === "value") {
-              const cancelNotice = cancellation(event.next.value);
-              if (cancelNotice) {
-                if (cancelNotice.requestId === id) cancel.abort();
-                continue;
-              }
-            }
-            queued = event.next;
+            const cancelNotice = next.status === "value" ? cancellation(next.value) : null;
+            if (!cancelNotice) queue.push(next);
+            else if (cancelNotice.requestId === id) cancel.abort();
+            else if (cancelNotice.requestId !== null) withdraw(queue, cancelNotice.requestId);
           }
+          await settled;
+          // The response may have completed just before the notice was read.
+          if (cancel.signal.aborted) throw new BridgeError("cancelled");
           if (!outcome.ok) throw outcome.error;
           response = outcome.value;
         } else {
@@ -274,5 +281,10 @@ export async function bridge(input, output, diagnostic, config) {
     }
     diagnostic.write(`${safe.message}\n`);
     return 1;
+  } finally {
+    // Destroy first: iterator.return() waits behind a pending read, which would
+    // never finish while the client keeps stdin open.
+    input.destroy();
+    await iterator.return();
   }
 }
