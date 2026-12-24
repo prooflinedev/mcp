@@ -2,6 +2,7 @@ import { once } from "node:events";
 
 export const PROTOCOL = "2025-11-25";
 const REQUEST_LIMIT = 8192;
+const QUEUE_LIMIT = 64;
 const RESPONSE_LIMIT = 8 * 1024 * 1024;
 const REQUEST_TIMEOUT = 35_000;
 const TRANSPORT_TIMEOUTS = new Set(["UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "ETIMEDOUT"]);
@@ -56,9 +57,10 @@ async function send(output, message) {
   if (!output.write(`${JSON.stringify(message)}\n`)) await once(output, "drain");
 }
 
-async function post(frame, config, protocol, notification) {
+async function post(frame, config, protocol, notification, cancelSignal) {
   let response;
-  const signal = AbortSignal.timeout(REQUEST_TIMEOUT);
+  const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT);
+  const signal = cancelSignal ? AbortSignal.any([timeoutSignal, cancelSignal]) : timeoutSignal;
   try {
     response = await fetch(`${config.origin}/mcp`, {
       method: "POST",
@@ -91,17 +93,52 @@ async function post(frame, config, protocol, notification) {
         chunks.push(chunk);
       }
     }
+    if (cancelSignal?.aborted) throw new BridgeError("cancelled");
     if (notification) return;
     try {
       return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
     } catch { throw new BridgeError("response"); }
   } catch (error) {
+    if (cancelSignal?.aborted) throw new BridgeError("cancelled");
     if (error instanceof BridgeError) throw error;
-    if (signal.aborted || TRANSPORT_TIMEOUTS.has(error.cause?.code ?? error.code)) {
+    if (timeoutSignal.aborted || TRANSPORT_TIMEOUTS.has(error.cause?.code ?? error.code)) {
       throw new BridgeError("timeout");
     }
     throw new BridgeError("transport");
   }
+}
+
+function parse(frame) {
+  let message;
+  try {
+    message = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(frame));
+  } catch { throw new BridgeError("jsonrpc", -32700); }
+  if (!object(message) || message.jsonrpc !== "2.0" || typeof message.method !== "string" ||
+      !message.method || "result" in message || "error" in message ||
+      ("id" in message && !identity(message.id)) ||
+      ("params" in message && !object(message.params) && !Array.isArray(message.params))) {
+    throw new BridgeError("jsonrpc", -32600);
+  }
+  return message;
+}
+
+function cancellation(frame) {
+  let message;
+  try { message = parse(frame); } catch { return null; }
+  if ("id" in message || message.method !== "notifications/cancelled") return null;
+  return { requestId: object(message.params) && identity(message.params.requestId) ? message.params.requestId : null };
+}
+
+/** Drops a request that was cancelled before it was forwarded. */
+function withdraw(queue, requestId) {
+  const index = queue.findIndex((item) => {
+    if (item.status !== "value") return false;
+    try {
+      const message = parse(item.value);
+      return "id" in message && message.id === requestId && message.method !== "initialize";
+    } catch { return false; }
+  });
+  if (index !== -1) queue.splice(index, 1);
 }
 
 function failure(error, id) {
@@ -117,18 +154,34 @@ export async function bridge(input, output, diagnostic, config) {
   let ready = false;
   let id = null;
   let notification = false;
+  const iterator = frames(input);
+  let pending = null;
+  const queue = [];
+  let ended = false;
+  const peek = () => {
+    if (!pending) {
+      pending = iterator.next().then(
+        (result) => (result.done ? { status: "done" } : { status: "value", value: result.value }),
+        (error) => ({ status: "error", error }),
+      );
+    }
+    return pending;
+  };
   try {
-    for await (const frame of frames(input)) {
-      let request;
-      try {
-        request = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(frame));
-      } catch { throw new BridgeError("jsonrpc", -32700); }
-      if (!object(request) || request.jsonrpc !== "2.0" || typeof request.method !== "string" ||
-          !request.method || "result" in request || "error" in request ||
-          ("id" in request && !identity(request.id)) ||
-          ("params" in request && !object(request.params) && !Array.isArray(request.params))) {
-        throw new BridgeError("jsonrpc", -32600);
+    while (true) {
+      let item;
+      if (queue.length) {
+        item = queue.shift();
+      } else if (ended) {
+        break;
+      } else {
+        item = await peek();
+        pending = null;
       }
+      if (item.status === "done") break;
+      if (item.status === "error") throw item.error;
+      const frame = item.value;
+      const request = parse(frame);
       notification = !("id" in request);
       id = notification ? null : request.id;
       const initializing = request.method === "initialize";
@@ -148,10 +201,53 @@ export async function bridge(input, output, diagnostic, config) {
         notification = false;
         continue;
       }
+      if (notification && request.method === "notifications/cancelled") {
+        id = null;
+        notification = false;
+        continue;
+      }
       let response;
       try {
-        response = await post(frame, config, protocol, notification);
+        if (ready && !notification && !initializing) {
+          const cancel = new AbortController();
+          let outcome = null;
+          let wake;
+          // One reaction for the whole request: racing `settled` per frame
+          // would retain a reaction per frame until the request finishes.
+          const settled = post(frame, config, protocol, notification, cancel.signal).then(
+            (value) => { outcome = { ok: true, value }; wake?.(null); },
+            (error) => { outcome = { ok: false, error }; wake?.(null); },
+          );
+          while (!outcome && !ended && !cancel.signal.aborted && queue.length < QUEUE_LIMIT) {
+            const next = await new Promise((resolve) => {
+              wake = resolve;
+              peek().then(resolve);
+            });
+            if (!next) break;
+            pending = null;
+            if (next.status === "done") {
+              ended = true;
+              break;
+            }
+            const cancelNotice = next.status === "value" ? cancellation(next.value) : null;
+            if (!cancelNotice) queue.push(next);
+            else if (cancelNotice.requestId === id) cancel.abort();
+            else if (cancelNotice.requestId !== null) withdraw(queue, cancelNotice.requestId);
+          }
+          await settled;
+          // The response may have completed just before the notice was read.
+          if (cancel.signal.aborted) throw new BridgeError("cancelled");
+          if (!outcome.ok) throw outcome.error;
+          response = outcome.value;
+        } else {
+          response = await post(frame, config, protocol, notification);
+        }
       } catch (error) {
+        if (!notification && error instanceof BridgeError && error.category === "cancelled") {
+          id = null;
+          notification = false;
+          continue;
+        }
         if (notification || !(error instanceof BridgeError) || error.category !== "timeout") throw error;
         await send(output, failure(error, id));
         id = null;
@@ -185,5 +281,10 @@ export async function bridge(input, output, diagnostic, config) {
     }
     diagnostic.write(`${safe.message}\n`);
     return 1;
+  } finally {
+    // Destroy first: iterator.return() waits behind a pending read, which would
+    // never finish while the client keeps stdin open.
+    input.destroy();
+    await iterator.return();
   }
 }
