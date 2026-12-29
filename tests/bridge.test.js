@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const binary = process.env.PROOFLINE_MCP_TEST_BIN ?? fileURLToPath(new URL("../src/cli.js", import.meta.url));
 // The bridge module next to the binary under test, so packed runs test the packed copy.
 // Resolve a symlinked binary (such as node_modules/.bin/proofline-mcp) to its target first.
-const { bridge } = await import(new URL("bridge.js", pathToFileURL(realpathSync(binary))).href);
+const { bridge, configuration } = await import(new URL("bridge.js", pathToFileURL(realpathSync(binary))).href);
 const token = "test-token-never-print";
 const protocol = "2025-11-25";
 const initialize = { jsonrpc: "2.0", id: "init", method: "initialize", params: {
@@ -126,6 +126,31 @@ test("invalid frames and lifecycle never reach the server", async (t) => {
     assert.equal(outcome.responses.length, 0);
     assert.ok(!outcome.stderr.includes("private-upstream-canary"));
   }
+});
+
+test("configuration rejects whitespace, control, invisible and non-ASCII token characters", () => {
+  // Zero-width space, BOM, soft hyphen, C1 next-line, right-to-left override and
+  // non-ASCII letters survive the whitespace-and-control check but can never be
+  // sent as an Authorization header value.
+  for (const bad of ["test-\u200Btoken", "test-\uFEFFtoken", "test-\u00ADtoken", "test-\u0085token", "test-\u202Etoken", "tokén", "test token", "test\x7Ftoken"]) {
+    assert.throws(() => configuration({ PROOFLINE_TOKEN: bad }), Error, `accepted ${JSON.stringify(bad)}`);
+  }
+  assert.throws(() => configuration({ PROOFLINE_TOKEN: "\u200B" }), /printable ASCII/, "a blank-looking token is still refused");
+  for (const good of ["test-token", "plp_~!#$%&'*+-.^_`|{}=/", "eyJhbGciOiJIUzI1NiJ9.payload.signature"]) {
+    configuration({ PROOFLINE_TOKEN: good });
+  }
+});
+
+test("a bridge started with an invisible or non-ASCII token refuses before any request", async (t) => {
+  const fixture = await server(t, () => assert.fail("unexpected request"));
+  for (const bad of ["test-\u200Btoken", "tok\u00E9en"]) {
+    const outcome = await run(fixture.origin, "", { PROOFLINE_TOKEN: bad });
+    assert.equal(outcome.code, 1);
+    assert.equal(outcome.responses.length, 0);
+    assert.match(outcome.stderr, /configuration invalid/);
+    assert.ok(!outcome.stderr.includes(bad), "the refused token is never printed");
+  }
+  assert.equal(fixture.requests.length, 0, "no request reaches the server");
 });
 
 test("a full-length question in a CJK script is relayed and the session continues", async (t) => {
