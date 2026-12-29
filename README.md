@@ -47,6 +47,8 @@ The server enforces each tool's scopes and repository access. See the [hosted to
 
 The default server URL is `https://proofline.sh`. For a dedicated Proofline deployment, set `PROOFLINE_BASE_URL` to its HTTPS origin. The package never opens a browser or stores credentials.
 
+Run `proofline-mcp --list-tools` to check a token and print the tools it can use, one per line, without wiring the bridge into an agent. It prints each tool's name and a one-line description, exits 0, and prints only a sanitized error to stderr with exit 1 when the token, origin or server refuses the request. The command reads `PROOFLINE_TOKEN` and `PROOFLINE_BASE_URL` the same way as the bridge, never repeats a write, and never prints the token or an upstream error body.
+
 ## Tools and results
 
 The package forwards the server's tool catalog and results unchanged. Call `tools/list` to discover the current catalog. To ask about code at a particular revision, call `ask_codebase` with `repository`, `question`, and a full indexed SHA as `commit`. To read an environment's latest published architecture document, call `get_architecture_document` with its `environment_id`. Available operations remain subject to token scopes, current repository authority, and organization policy.
