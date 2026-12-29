@@ -13,7 +13,7 @@ const TRANSPORT_TIMEOUTS = new Set(["UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_
 const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const identity = (value) => typeof value === "string" || Number.isSafeInteger(value);
 
-class BridgeError extends Error {
+export class BridgeError extends Error {
   constructor(category, code = -32000, status) {
     super(`Proofline MCP ${category} failure${status ? ` (HTTP ${status})` : ""}.`);
     this.category = category;
@@ -120,6 +120,34 @@ async function post(frame, config, protocol, notification) {
     }
     throw new BridgeError("transport");
   }
+}
+
+/** Reads the tool catalog once, using the same handshake and transport as the bridge. */
+export async function listTools(config) {
+  const initialize = { jsonrpc: "2.0", id: "list-tools-initialize", method: "initialize", params: {
+    protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: "proofline-mcp-cli", version: "1" },
+  } };
+  const initialized = await post(Buffer.from(JSON.stringify(initialize)), config, undefined, false);
+  if (!object(initialized) || initialized.jsonrpc !== "2.0" || initialized.id !== initialize.id ||
+      !object(initialized.result) || initialized.result.protocolVersion !== PROTOCOL || "error" in initialized) {
+    throw new BridgeError("lifecycle");
+  }
+  const ready = { jsonrpc: "2.0", method: "notifications/initialized" };
+  await post(Buffer.from(JSON.stringify(ready)), config, PROTOCOL, true);
+  const list = { jsonrpc: "2.0", id: "list-tools", method: "tools/list", params: {} };
+  const response = await post(Buffer.from(JSON.stringify(list)), config, PROTOCOL, false);
+  if (!object(response) || response.jsonrpc !== "2.0" || response.id !== list.id ||
+      ("result" in response) === ("error" in response)) {
+    throw new BridgeError("response");
+  }
+  if ("error" in response) throw new BridgeError("server");
+  const tools = response.result?.tools;
+  if (!Array.isArray(tools) || !tools.every((tool) => object(tool) &&
+      typeof tool.name === "string" && tool.name &&
+      (tool.description === undefined || typeof tool.description === "string"))) {
+    throw new BridgeError("response");
+  }
+  return tools.map((tool) => ({ name: tool.name, description: tool.description ?? "" }));
 }
 
 function failure(error, id) {
