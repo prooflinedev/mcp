@@ -27,6 +27,12 @@ export function configuration(env) {
   if (!token || /[\s\x00-\x1f\x7f]/u.test(token)) {
     throw new BridgeError("configuration: set PROOFLINE_TOKEN");
   }
+  // Authorization header values must be ByteStrings. An invisible or non-ASCII
+  // character in a copied token would otherwise fail the first request with an
+  // opaque error that never names the token as the problem.
+  if (/[^\x21-\x7e]/u.test(token)) {
+    throw new BridgeError("configuration: PROOFLINE_TOKEN must contain only printable ASCII");
+  }
   const raw = env.PROOFLINE_BASE_URL ?? "https://proofline.sh";
   let origin;
   try { origin = new URL(raw); } catch { throw new BridgeError("configuration: invalid origin"); }
