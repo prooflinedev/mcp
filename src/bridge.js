@@ -1,5 +1,3 @@
-import { once } from "node:events";
-
 export const PROTOCOL = "2025-11-25";
 // 1 MiB of raw bytes per input line, the limit proposed for the CLI's bridge
 // (prooflinedev/cli#144). It fits the longest bounded string in the server's
@@ -71,7 +69,24 @@ async function* frames(input) {
 }
 
 async function send(output, message) {
-  if (!output.write(`${JSON.stringify(message)}\n`)) await once(output, "drain");
+  if (output.destroyed || output.closed) throw new BridgeError("output");
+  if (output.write(`${JSON.stringify(message)}\n`)) return;
+  // The agent on the other end can stop reading and close the pipe, and then no
+  // drain ever arrives: waiting for one alone would keep the bridge alive with a
+  // response it can never deliver. A close or an error ends the wait and the bridge.
+  await new Promise((resolve, reject) => {
+    const settle = (finish) => {
+      output.off("drain", onDrain);
+      output.off("close", onClosed);
+      output.off("error", onClosed);
+      finish();
+    };
+    const onDrain = () => settle(resolve);
+    const onClosed = () => settle(() => reject(new BridgeError("output")));
+    output.on("drain", onDrain);
+    output.on("close", onClosed);
+    output.on("error", onClosed);
+  });
 }
 
 async function post(frame, config, protocol, notification) {
