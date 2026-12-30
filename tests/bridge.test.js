@@ -245,3 +245,34 @@ test("a timed-out response produces a correlated error and leaves stdio open", {
     "initialize", "notifications/initialized", "tools/call", "tools/list",
   ]);
 });
+
+test("PROOFLINE_TIMEOUT_MS raises the transport deadline", { timeout: 10_000 }, async (t) => {
+  const tools = { tools: [] };
+  const fixture = await server(t, (body, response) => json(response, { jsonrpc: "2.0", id: body.id, result: tools }));
+  // The bridge has to hand the configured deadline to AbortSignal.timeout; the
+  // preload shortens it so the test does not wait a minute.
+  const preload = `
+    const timeout = AbortSignal.timeout;
+    AbortSignal.timeout = (milliseconds) => {
+      if (milliseconds !== 60_000) throw new RangeError("expected the configured 60 second deadline, got " + milliseconds);
+      return timeout.call(AbortSignal, 1_000);
+    };
+  `;
+  const outcome = await run(fixture.origin, [initialize, notification, { jsonrpc: "2.0", id: 3, method: "tools/list" }], {
+    PROOFLINE_TIMEOUT_MS: "60000",
+    NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(preload)}`,
+  });
+  assert.equal(outcome.code, 0);
+  assert.deepEqual(outcome.responses.map((response) => response.id), ["init", 3]);
+});
+
+test("a deadline below the transport floor is refused at startup", async () => {
+  const tooShort = await run("http://127.0.0.1:1", [], { PROOFLINE_TIMEOUT_MS: "1000" });
+  assert.equal(tooShort.code, 1);
+  assert.match(tooShort.stderr, /configuration: PROOFLINE_TIMEOUT_MS must be between 35000 and 600000/);
+  assert.deepEqual(tooShort.responses, []);
+
+  const notANumber = await run("http://127.0.0.1:1", [], { PROOFLINE_TIMEOUT_MS: "soon" });
+  assert.equal(notANumber.code, 1);
+  assert.match(notANumber.stderr, /configuration: PROOFLINE_TIMEOUT_MS must be whole milliseconds/);
+});
