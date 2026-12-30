@@ -36,7 +36,18 @@ export function configuration(env) {
         ["127.0.0.1", "[::1]"].includes(origin.hostname)))) {
     throw new BridgeError("configuration: require an HTTPS origin or loopback IP");
   }
-  return { token, origin: origin.origin };
+  const rawTimeout = env.PROOFLINE_TIMEOUT_MS;
+  let timeout = REQUEST_TIMEOUT;
+  if (rawTimeout !== undefined) {
+    if (!/^\d+$/.test(rawTimeout)) {
+      throw new BridgeError("configuration: PROOFLINE_TIMEOUT_MS must be whole milliseconds");
+    }
+    timeout = Number(rawTimeout);
+    if (timeout < REQUEST_TIMEOUT || timeout > 600_000) {
+      throw new BridgeError("configuration: PROOFLINE_TIMEOUT_MS must be between 35000 and 600000");
+    }
+  }
+  return { token, origin: origin.origin, timeout };
 }
 
 async function* frames(input) {
@@ -76,7 +87,7 @@ async function send(output, message) {
 
 async function post(frame, config, protocol, notification) {
   let response;
-  const signal = AbortSignal.timeout(REQUEST_TIMEOUT);
+  const signal = AbortSignal.timeout(config.timeout ?? REQUEST_TIMEOUT);
   try {
     response = await fetch(`${config.origin}/mcp`, {
       method: "POST",
