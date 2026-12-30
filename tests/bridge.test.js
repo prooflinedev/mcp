@@ -245,3 +245,31 @@ test("a timed-out response produces a correlated error and leaves stdio open", {
     "initialize", "notifications/initialized", "tools/call", "tools/list",
   ]);
 });
+
+test("a closed stdout ends the bridge instead of waiting for a drain that never comes", { timeout: 5_000 }, async () => {
+  // The agent that started the bridge stops reading and closes its end while a
+  // response is waiting for backpressure to clear: write() has already reported a
+  // full buffer, "drain" will never arrive, and the process has to exit anyway.
+  const output = new Writable({ highWaterMark: 0, write() {} });
+  const diagnostic = new Writable({ write(chunk, encoding, callback) { callback(); } });
+  const input = Readable.from([frame(ping("early"))]);
+  const closed = new Promise((resolve) => setTimeout(() => { output.destroy(); resolve("closed"); }, 50));
+  const outcome = await Promise.race([
+    bridge(input, output, diagnostic, { token, origin: "http://127.0.0.1:1" }),
+    new Promise((resolve) => setTimeout(() => resolve("still waiting for drain"), 1_000)),
+  ]);
+  await closed;
+  assert.equal(outcome, 1, "the bridge exits once it can no longer write a response");
+});
+
+test("an output that errors with EPIPE ends the bridge without an uncaught error", { timeout: 5_000 }, async () => {
+  // The agent process is gone, so the pipe under stdout reports EPIPE.
+  const output = new Writable({ highWaterMark: 0, write(chunk, encoding, callback) { callback(new Error("EPIPE")); } });
+  const diagnostic = new Writable({ write(chunk, encoding, callback) { callback(); } });
+  const input = Readable.from([frame(ping("early"))]);
+  const outcome = await Promise.race([
+    bridge(input, output, diagnostic, { token, origin: "http://127.0.0.1:1" }),
+    new Promise((resolve) => setTimeout(() => resolve("still waiting for drain"), 1_000)),
+  ]);
+  assert.equal(outcome, 1, "the bridge exits instead of crashing on the stream error");
+});
