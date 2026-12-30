@@ -87,10 +87,10 @@ test("packed stdio bridge preserves tools, untrusted results, incomplete status 
 });
 
 test("HTTP refusals, redirects and malformed responses fail once without leaking bodies", async (t) => {
-  for (const mode of ["503", "302", "wrong-id", "sse", "session", "oversize"]) {
+  for (const mode of ["500", "302", "wrong-id", "sse", "session", "oversize"]) {
     await t.test(mode, async (t) => {
       const fixture = await server(t, (body, response) => {
-        if (mode === "503" || mode === "302") {
+        if (mode === "500" || mode === "302") {
           response.writeHead(Number(mode), { Location: "https://must-not-follow.invalid", "Retry-After": "0" });
           return response.end("private-upstream-canary");
         }
@@ -103,6 +103,7 @@ test("HTTP refusals, redirects and malformed responses fail once without leaking
       assert.equal(outcome.code, 1);
       assert.equal(outcome.responses.at(-1).id, 7);
       assert.equal(outcome.responses.at(-1).error.code, -32000);
+      assert.ok(!("retry_after" in outcome.responses.at(-1).error.data));
       assert.equal(fixture.requests.length, 3);
       assert.ok(!JSON.stringify(outcome).includes("private-upstream-canary"));
     });
@@ -244,4 +245,69 @@ test("a timed-out response produces a correlated error and leaves stdio open", {
   assert.deepEqual(fixture.requests.map((request) => request.method), [
     "initialize", "notifications/initialized", "tools/call", "tools/list",
   ]);
+});
+
+test("a 429 or 503 answers only the refused request, carries Retry-After and keeps the session", { timeout: 10_000 }, async (t) => {
+  const future = new Date(Date.now() + 120_000).toUTCString();
+  const past = new Date(Date.now() - 60_000).toUTCString();
+  const cases = [
+    { id: "429-seconds", status: 429, header: "7", retryAfter: 7 },
+    { id: "429-whitespace", status: 429, header: "  0  ", retryAfter: 0 },
+    { id: "503-date", status: 503, header: future, range: [100, 120] },
+    { id: "503-past", status: 503, header: past, retryAfter: 0 },
+    { id: "429-capped", status: 429, header: "99999999999999999999", retryAfter: 86_400 },
+    { id: "503-invalid", status: 503, header: "soon" },
+    { id: "429-negative", status: 429, header: "-5" },
+    { id: "503-absent", status: 503 },
+  ];
+  const fixture = await server(t, (body, response) => {
+    const refused = cases.find((item) => item.id === body.id);
+    if (!refused) return json(response, { jsonrpc: "2.0", id: body.id, result: { tools: [] } });
+    response.writeHead(refused.status, {
+      "content-type": "application/problem+json",
+      ...(refused.header !== undefined ? { "Retry-After": refused.header } : {}),
+    });
+    return response.end("private-upstream-canary");
+  });
+  const refusedCalls = cases.map((item) => ({ ...call, id: item.id }));
+  const after = { jsonrpc: "2.0", id: "after", method: "tools/list" };
+  const outcome = await run(fixture.origin, [initialize, notification, ...refusedCalls, after]);
+  assert.equal(outcome.code, 0, "a transient refusal is not fatal");
+  assert.equal(outcome.stderr, "");
+  cases.forEach((item, index) => {
+    const response = outcome.responses[index + 1];
+    assert.equal(response.jsonrpc, "2.0");
+    assert.equal(response.id, item.id);
+    assert.equal(response.error.code, -32000);
+    assert.equal(response.error.data.category, "http");
+    assert.equal(response.error.data.http_status, item.status);
+    if ("retryAfter" in item) {
+      assert.equal(response.error.data.retry_after, item.retryAfter, item.id);
+    } else if (item.range) {
+      assert.ok(response.error.data.retry_after >= item.range[0] &&
+        response.error.data.retry_after <= item.range[1],
+      `${item.id}: ${response.error.data.retry_after}`);
+    } else {
+      assert.ok(!("retry_after" in response.error.data), item.id);
+    }
+  });
+  assert.deepEqual(outcome.responses.at(-1), { jsonrpc: "2.0", id: "after", result: { tools: [] } });
+  assert.deepEqual(fixture.requests.map((request) => request.id ?? request.method),
+    ["init", "notifications/initialized", ...cases.map((item) => item.id), "after"]);
+  assert.ok(!JSON.stringify(outcome).includes("private-upstream-canary"));
+});
+
+test("a throttled notification still exits the bridge", async (t) => {
+  const fixture = await server(t, (_body, response) => {
+    response.writeHead(429, { "content-type": "application/problem+json", "Retry-After": "5" });
+    return response.end("private-upstream-canary");
+  });
+  const cancelled = { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "probe" } };
+  const outcome = await run(fixture.origin, [initialize, notification, cancelled, call]);
+  assert.equal(outcome.code, 1);
+  assert.deepEqual(outcome.responses.map((response) => response.id), ["init"]);
+  assert.equal(outcome.stderr, "Proofline MCP http failure (HTTP 429).\n");
+  assert.deepEqual(fixture.requests.map((request) => request.method),
+    ["initialize", "notifications/initialized", "notifications/cancelled"]);
+  assert.ok(!JSON.stringify(outcome).includes("private-upstream-canary"));
 });
