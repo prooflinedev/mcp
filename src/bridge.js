@@ -9,17 +9,38 @@ export const PROTOCOL = "2025-11-25";
 const REQUEST_LIMIT = 1024 * 1024;
 const RESPONSE_LIMIT = 8 * 1024 * 1024;
 const REQUEST_TIMEOUT = 35_000;
+// The server refused these before processing the request; answer the one request and keep the session.
+const TRANSIENT_HTTP_STATUSES = new Set([429, 503]);
+const RETRY_AFTER_LIMIT = 86_400;
 const TRANSPORT_TIMEOUTS = new Set(["UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "ETIMEDOUT"]);
 const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const identity = (value) => typeof value === "string" || Number.isSafeInteger(value);
 
 class BridgeError extends Error {
-  constructor(category, code = -32000, status) {
+  constructor(category, code = -32000, status, retryAfter) {
     super(`Proofline MCP ${category} failure${status ? ` (HTTP ${status})` : ""}.`);
     this.category = category;
     this.code = code;
     this.status = status;
+    this.retryAfter = retryAfter;
   }
+}
+
+/** Whole seconds from a Retry-After header (delta-seconds or HTTP-date), or undefined when absent or invalid. */
+function retryAfterSeconds(value, now = Date.now()) {
+  if (typeof value !== "string") return undefined;
+  const text = value.trim();
+  let seconds;
+  if (/^\d+$/u.test(text)) {
+    const digits = text.replace(/^0+(?=\d)/u, "");
+    seconds = digits.length > 9 ? RETRY_AFTER_LIMIT : Number(digits);
+  } else {
+    if (!/^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/u.test(text)) return undefined;
+    const at = Date.parse(text);
+    if (Number.isNaN(at)) return undefined;
+    seconds = Math.max(0, Math.ceil((at - now) / 1000));
+  }
+  return Math.min(seconds, RETRY_AFTER_LIMIT);
 }
 
 export function configuration(env) {
@@ -92,8 +113,11 @@ async function post(frame, config, protocol, notification) {
       body: frame,
     });
     if (response.status !== (notification ? 202 : 200)) {
+      const retryAfter = TRANSIENT_HTTP_STATUSES.has(response.status)
+        ? retryAfterSeconds(response.headers.get("retry-after"))
+        : undefined;
       await response.body?.cancel();
-      throw new BridgeError("http", -32000, response.status);
+      throw new BridgeError("http", -32000, response.status, retryAfter);
     }
     if (response.headers.has("mcp-session-id") || (!notification &&
         response.headers.get("content-type")?.split(";")[0].trim() !== "application/json")) {
@@ -125,11 +149,13 @@ async function post(frame, config, protocol, notification) {
 function failure(error, id) {
   return { jsonrpc: "2.0", id, error: {
     code: error.code, message: error.message,
-    data: { category: error.category, ...(error.status ? { http_status: error.status } : {}) },
+    data: { category: error.category, ...(error.status ? { http_status: error.status } : {}),
+      ...(error.retryAfter !== undefined ? { retry_after: error.retryAfter } : {}) },
   } };
 }
 
-/** Serial, bounded bridge for Proofline's stateless JSON MCP endpoint. Never retries. */
+/** Serial, bounded bridge for Proofline's stateless JSON MCP endpoint. Never retries; a timed-out or
+ * transiently refused request answers only that request, so the agent decides when to try again. */
 export async function bridge(input, output, diagnostic, config) {
   let protocol;
   let ready = false;
@@ -170,7 +196,10 @@ export async function bridge(input, output, diagnostic, config) {
       try {
         response = await post(frame, config, protocol, notification);
       } catch (error) {
-        if (notification || !(error instanceof BridgeError) || error.category !== "timeout") throw error;
+        const recoverable = error instanceof BridgeError &&
+          (error.category === "timeout" ||
+           (error.category === "http" && TRANSIENT_HTTP_STATUSES.has(error.status)));
+        if (notification || !recoverable) throw error;
         await send(output, failure(error, id));
         id = null;
         continue;
