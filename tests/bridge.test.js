@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const binary = process.env.PROOFLINE_MCP_TEST_BIN ?? fileURLToPath(new URL("../src/cli.js", import.meta.url));
 // The bridge module next to the binary under test, so packed runs test the packed copy.
 // Resolve a symlinked binary (such as node_modules/.bin/proofline-mcp) to its target first.
-const { bridge } = await import(new URL("bridge.js", pathToFileURL(realpathSync(binary))).href);
+const { bridge, configuration } = await import(new URL("bridge.js", pathToFileURL(realpathSync(binary))).href);
 const token = "test-token-never-print";
 const protocol = "2025-11-25";
 const initialize = { jsonrpc: "2.0", id: "init", method: "initialize", params: {
@@ -126,6 +126,33 @@ test("invalid frames and lifecycle never reach the server", async (t) => {
     assert.equal(outcome.responses.length, 0);
     assert.ok(!outcome.stderr.includes("private-upstream-canary"));
   }
+});
+
+test("configuration() rejects invisible and non-ASCII characters in the token", () => {
+  for (const bad of [
+    "test-token-never-print​", // zero-width space, picked up while copying a token
+    "tést-token-never-print", // non-ASCII, Latin-1-representable: fetch() would send it as a raw byte
+    "test-token-never -print", // non-breaking space: not matched by a plain \s check
+    "test-token never-print", // line separator
+  ]) {
+    assert.throws(
+      () => configuration({ PROOFLINE_TOKEN: bad }),
+      (error) => error.category === "configuration: set PROOFLINE_TOKEN" && !error.message.includes(bad),
+    );
+  }
+  // The full range of ordinary bearer-token characters is still accepted.
+  assert.doesNotThrow(() => configuration({ PROOFLINE_TOKEN: "plp_Az09-_.~" }));
+});
+
+test("a token with an invisible or non-ASCII character fails at startup, never reaching the server", async (t) => {
+  const fixture = await server(t, () => assert.fail("unexpected request"));
+  for (const bad of ["test-token-never-print​", "tést-token-never-print"]) {
+    const outcome = await run(fixture.origin, [initialize], { PROOFLINE_TOKEN: bad });
+    assert.equal(outcome.code, 1);
+    assert.equal(outcome.responses.length, 0, "configuration fails before any JSON-RPC response is possible");
+    assert.ok(!outcome.stderr.includes(bad));
+  }
+  assert.equal(fixture.requests.length, 0);
 });
 
 test("a full-length question in a CJK script is relayed and the session continues", async (t) => {
