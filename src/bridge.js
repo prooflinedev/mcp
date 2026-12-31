@@ -24,7 +24,15 @@ class BridgeError extends Error {
 
 export function configuration(env) {
   const token = env.PROOFLINE_TOKEN;
-  if (!token || /[\s\x00-\x1f\x7f]/u.test(token)) {
+  // Visible ASCII only (0x21-0x7e): covers every valid bearer token, and
+  // rejects whitespace, control characters, invisible characters (a zero-
+  // width space picked up while copying a token), and non-ASCII characters
+  // (e.g. "é") up front. Left unchecked, a zero-width space throws deep
+  // inside the first request's `fetch()` call with a message that never
+  // names the token, and a Latin-1-representable non-ASCII character is not
+  // caught by `fetch()` at all and is sent as raw bytes in the Authorization
+  // header (prooflinedev/sdk-typescript#139 is the same bug class).
+  if (!token || /[^\x21-\x7e]/u.test(token)) {
     throw new BridgeError("configuration: set PROOFLINE_TOKEN");
   }
   const raw = env.PROOFLINE_BASE_URL ?? "https://proofline.sh";
